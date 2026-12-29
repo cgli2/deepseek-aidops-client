@@ -100,8 +100,11 @@ impl AgentRuntimeSet for ExternalAgentProvider {
     fn set_workspace(&self, workspace: &Path) {
         if self.workspace.read().unwrap().as_path() != workspace {
             *self.workspace.write().unwrap() = workspace.to_path_buf();
-            self.refresh();
         }
+    }
+
+    fn current_workspace(&self) -> Option<PathBuf> {
+        Some(self.workspace.read().unwrap().clone())
     }
 }
 
@@ -194,7 +197,7 @@ fn probe_versions(resolved: &[ResolvedAgent]) -> Vec<Option<String>> {
                     if !item.enabled {
                         return None;
                     }
-                    program.as_deref().and_then(detect::probe_version)
+                    program.as_deref().and_then(detect::probe_version_cached)
                 })
             })
             .collect();

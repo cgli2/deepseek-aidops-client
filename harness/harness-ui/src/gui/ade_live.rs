@@ -587,6 +587,10 @@ pub struct AdeUiState {
     pub agent_overrides: Vec<AgentConfigEntry>,
     /// 审查单过滤：all / pending / approved / rejected
     pub review_filter: String,
+    /// 后台 Agent 探测完成信号（避免在 UI 线程同步执行 `--version` 探测）。
+    pub agents_refresh_rx: Option<std::sync::mpsc::Receiver<()>>,
+    /// 后台探测完成后的提示文案。
+    pub agents_refresh_note: Option<String>,
 }
 
 #[cfg(test)]

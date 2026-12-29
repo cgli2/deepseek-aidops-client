@@ -223,13 +223,14 @@ pub(super) fn show(state: &mut AppState, ctx: &egui::Context, pal: Palette) {
         reload(state);
     }
     poll_bg(state);
+    poll_agents_refresh(state);
     let live_running = state
         .ade_ui
         .live
         .lock()
         .map(|live| live.looks_running())
         .unwrap_or(false);
-    if state.ade_busy || live_running {
+    if state.ade_busy || live_running || state.ade_ui.agents_refresh_rx.is_some() {
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 
@@ -334,9 +335,12 @@ pub(super) fn show(state: &mut AppState, ctx: &egui::Context, pal: Palette) {
 fn reload(state: &mut AppState) {
     let ws = PathBuf::from(&state.active_project);
     let project_changed = state.ade_loaded_project != state.active_project;
+    // 只在工作区确实切换时后台探测，绝不在 UI 线程同步执行 `--version` 探测。
     if project_changed {
-        state.host.agent_runtimes.set_workspace(&ws);
-        state.host.agent_runtimes.refresh();
+        let provider_ws = state.host.agent_runtimes.current_workspace();
+        if provider_ws.as_deref() != Some(ws.as_path()) {
+            spawn_agents_refresh(state, None);
+        }
     }
     state.ade_runs = AdeStore::new(&ws).list_runs();
     state.ade_evolution = EvolutionEngine::new(&ws).list();
@@ -351,6 +355,50 @@ fn reload(state: &mut AppState) {
         .unwrap_or(false);
     if !still_exists {
         state.ade_selected = state.ade_runs.first().map(|run| run.run_id.clone());
+    }
+}
+
+/// 在后台线程切换工作区并重新探测 Agent，完成后通过通道通知 UI 就地刷新。
+fn spawn_agents_refresh(state: &mut AppState, success_note: Option<String>) {
+    let runtimes = state.host.agent_runtimes.clone();
+    let ws = PathBuf::from(&state.active_project);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("ade-agent-refresh".into())
+        .spawn(move || {
+            runtimes.set_workspace(&ws);
+            runtimes.refresh();
+            let _ = tx.send(());
+        })
+        .ok();
+    state.ade_ui.agents_refresh_rx = Some(rx);
+    state.ade_ui.agents_refresh_note = success_note;
+    if state.ade_ui.agents_refresh_rx.is_some() && !state.ade_busy {
+        state.ade_note = "正在后台探测 Agent…".into();
+    }
+}
+
+fn poll_agents_refresh(state: &mut AppState) {
+    let received = state
+        .ade_ui
+        .agents_refresh_rx
+        .as_ref()
+        .map(|rx| rx.try_recv());
+    let done = match received {
+        Some(Ok(())) | Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => true,
+        _ => false,
+    };
+    if !done {
+        return;
+    }
+    state.ade_ui.agents_refresh_rx = None;
+    let ws = PathBuf::from(&state.active_project);
+    state.ade_agents = state.host.agent_runtimes.descriptors();
+    state.ade_ui.agent_overrides = harness_runtime::ade::load_entries(&ws).unwrap_or_default();
+    if let Some(note) = state.ade_ui.agents_refresh_note.take() {
+        state.ade_note = note;
+    } else if state.ade_note == "正在后台探测 Agent…" {
+        state.ade_note = format!("已更新 {} 个 Agent", state.ade_agents.len());
     }
 }
 
@@ -2066,12 +2114,10 @@ fn run_action(state: &mut AppState, action: AdeAction) {
             let id = entry.id.clone();
             match upsert_agent_entry(&ws, entry) {
                 Ok(_) => {
-                    state.host.agent_runtimes.set_workspace(&ws);
-                    state.host.agent_runtimes.refresh();
                     state.ade_ui.agent_form = None;
                     state.ade_ui.agent_form_error.clear();
                     reload(state);
-                    state.ade_note = format!("已保存 Agent 配置：{id}");
+                    spawn_agents_refresh(state, Some(format!("已保存 Agent 配置：{id}")));
                 }
                 Err(error) => {
                     state.ade_ui.agent_form_error = format!("保存失败：{error}");
@@ -2082,14 +2128,15 @@ fn run_action(state: &mut AppState, action: AdeAction) {
             let ws = PathBuf::from(&state.active_project);
             match remove_agent_entry(&ws, &id) {
                 Ok(_) => {
-                    state.host.agent_runtimes.set_workspace(&ws);
-                    state.host.agent_runtimes.refresh();
                     reload(state);
-                    state.ade_note = if custom {
-                        format!("已删除自定义 Agent：{id}")
-                    } else {
-                        format!("已恢复内置 Agent 默认配置：{id}")
-                    };
+                    spawn_agents_refresh(
+                        state,
+                        Some(if custom {
+                            format!("已删除自定义 Agent：{id}")
+                        } else {
+                            format!("已恢复内置 Agent 默认配置：{id}")
+                        }),
+                    );
                 }
                 Err(error) => state.ade_note = format!("删除失败：{error}"),
             }
@@ -2098,23 +2145,20 @@ fn run_action(state: &mut AppState, action: AdeAction) {
             let ws = PathBuf::from(&state.active_project);
             match set_agent_enabled(&ws, &id, enabled) {
                 Ok(_) => {
-                    state.host.agent_runtimes.set_workspace(&ws);
-                    state.host.agent_runtimes.refresh();
                     reload(state);
-                    state.ade_note = format!(
-                        "Agent {id} 已{}",
-                        if enabled { "启用" } else { "禁用" }
+                    spawn_agents_refresh(
+                        state,
+                        Some(format!(
+                            "Agent {id} 已{}",
+                            if enabled { "启用" } else { "禁用" }
+                        )),
                     );
                 }
                 Err(error) => state.ade_note = format!("更新失败：{error}"),
             }
         }
         AdeAction::RefreshAgents => {
-            let ws = PathBuf::from(&state.active_project);
-            state.host.agent_runtimes.set_workspace(&ws);
-            state.host.agent_runtimes.refresh();
-            reload(state);
-            state.ade_note = format!("已重新探测 {} 个 Agent", state.ade_agents.len());
+            spawn_agents_refresh(state, Some("已重新探测 Agent".into()));
         }
         AdeAction::Validate { proposal_id } => {
             let ws = PathBuf::from(&state.active_project);

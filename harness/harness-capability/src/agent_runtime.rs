@@ -328,8 +328,13 @@ pub trait AgentRuntimeSet: Any + Send + Sync {
     /// 重新探测环境（例如用户刚刚安装了某个 CLI）。
     fn refresh(&self) {}
 
-    /// 切换配置所属工作区并重新探测（默认无操作，兼容静态 Provider）。
+    /// 仅切换配置所属工作区（不隐式探测，调用方需随后显式 `refresh()`；默认无操作）。
     fn set_workspace(&self, _workspace: &std::path::Path) {}
+
+    /// 当前配置所属工作区（默认未知；用于判断是否需要切换并刷新）。
+    fn current_workspace(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 #[cfg(test)]

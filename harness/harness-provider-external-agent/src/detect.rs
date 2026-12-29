@@ -1,8 +1,10 @@
 //! 本机命令探测（PATH + 环境变量覆盖 + 原生配置目录），不修改任何外部产品文件。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use harness_capability::agent_runtime::{AgentProtocol, AgentRuntimeDescriptor};
 
@@ -192,13 +194,35 @@ pub fn probe_version(program: &Path) -> Option<String> {
         });
         let _ = tx.send(result);
     });
-    match rx.recv_timeout(Duration::from_millis(1500)) {
+    match rx.recv_timeout(Duration::from_millis(2000)) {
         Ok(Some(text)) => {
             let line = text.lines().next().unwrap_or("").trim().to_string();
             (!line.is_empty()).then_some(line)
         }
         _ => None,
     }
+}
+
+/// 带缓存的版本探测：避免每次刷新都同步等待 `--version`（例如 npm shim 启动较慢）。
+///
+/// 缓存键为实际解析出的可执行文件路径，TTL 10 分钟；探测失败结果同样缓存，
+/// 防止反复阻塞在超时等待上。
+pub fn probe_version_cached(program: &Path) -> Option<String> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Option<String>, Instant)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = program.to_path_buf();
+    if let Ok(guard) = cache.lock() {
+        if let Some((value, at)) = guard.get(&key) {
+            if at.elapsed() < Duration::from_secs(600) {
+                return value.clone();
+            }
+        }
+    }
+    let value = probe_version(program);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, (value.clone(), Instant::now()));
+    }
+    value
 }
 
 /// 生效配置：预设叠加覆盖后的命令与元信息。

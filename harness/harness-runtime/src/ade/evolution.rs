@@ -6,6 +6,7 @@
 //! - 沙箱通过后仍必须人工批准，永不自动改写正在运行的系统；
 //! - 每次状态流转写入 `.harness/evolution/ledger.jsonl`，支持回溯与回滚。
 
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -16,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::models::*;
+use crate::monitoring::event::{AgentEventEnvelope, EventKind};
+use crate::monitoring::incident::{read_wal, quality_report, IncidentBook};
 
 const EVOLUTION_DIR_REL: &str = ".harness/evolution";
 
@@ -131,6 +134,9 @@ pub struct EvolutionProposal {
     pub evidence: Vec<String>,
     #[serde(default)]
     pub source_run_id: Option<String>,
+    /// 证据来源引用（如 monitoring:incident:<id> / monitoring:metric:<session>:<kind>），用于去重与追溯。
+    #[serde(default)]
+    pub source_ref: Option<String>,
     pub patch_summary: String,
     #[serde(default)]
     pub patches: Vec<EvolutionPatchFile>,
@@ -183,6 +189,37 @@ impl Default for EvolutionConfig {
                 .unwrap_or(600),
         }
     }
+}
+
+/// 会话级监控指标摘要（来自 self-monitor WAL）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SessionMonitoringMetrics {
+    pub session_id: String,
+    pub total_events: u64,
+    pub incidents: u32,
+    /// S0..S3 事件分布。
+    pub severity_hist: [u32; 4],
+    pub max_repeat: u32,
+    pub tap_dropped: u64,
+    pub delivery_judged: u32,
+    /// 验收标准未全部给出证据的交付判定次数。
+    pub delivery_evidence_gaps: u32,
+}
+
+/// 监控接入报告：扫描范围、指标与自动生成的演进提案。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MonitoringIngestReport {
+    pub scanned_files: usize,
+    pub processed_files: usize,
+    pub skipped_files: Vec<String>,
+    pub sessions: Vec<SessionMonitoringMetrics>,
+    pub incidents: usize,
+    pub created_proposals: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct MonitoringIngestState {
+    files: BTreeMap<String, u64>,
 }
 
 pub struct EvolutionEngine {
@@ -305,6 +342,7 @@ impl EvolutionEngine {
             risk,
             evidence,
             source_run_id: None,
+            source_ref: None,
             patch_summary,
             patches,
             verification_plan: vec![
@@ -450,6 +488,288 @@ impl EvolutionEngine {
             }
         }
         Ok(created)
+    }
+
+    pub fn monitoring_state_path(&self) -> PathBuf {
+        self.evolution_dir().join("monitoring-ingest.json")
+    }
+
+    fn load_monitoring_state(&self) -> MonitoringIngestState {
+        fs::read(self.monitoring_state_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<MonitoringIngestState>(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_monitoring_state(&self, state: &MonitoringIngestState) -> Result<()> {
+        fs::create_dir_all(self.evolution_dir())?;
+        write_atomic(
+            &self.monitoring_state_path(),
+            &serde_json::to_vec_pretty(state).map_err(Error::Serde)?,
+        )
+    }
+
+    fn propose_from_monitoring(
+        &self,
+        source_ref: &str,
+        title: &str,
+        rationale: &str,
+        target: EvolutionTarget,
+        risk: EvolutionRisk,
+        evidence: Vec<String>,
+        patches: Vec<EvolutionPatchFile>,
+    ) -> Result<Option<EvolutionProposal>> {
+        if self
+            .list()
+            .iter()
+            .any(|proposal| proposal.source_ref.as_deref() == Some(source_ref))
+        {
+            return Ok(None);
+        }
+        let mut proposal = self.propose(title, rationale, target, risk, evidence, patches, false)?;
+        proposal.source_ref = Some(source_ref.to_string());
+        self.save(&proposal)?;
+        self.ledger(&proposal, "proposed_from_monitoring")?;
+        Ok(Some(proposal))
+    }
+
+    /// 扫描 `<workspace>/.harness/self-monitor/spool/**/events-*.jsonl` 的监控事故与质量指标，
+    /// 自动生成去重的演进提案（仅提案，仍需沙箱验证与人工批准）。
+    ///
+    /// 增量策略：未变化的 WAL 文件按大小跳过；即使重扫，也以 `source_ref` 去重保证不重复提案。
+    pub fn ingest_monitoring(&self) -> Result<MonitoringIngestReport> {
+        let spool_root = self.workspace.join(".harness/self-monitor/spool");
+        let mut report = MonitoringIngestReport::default();
+        let mut state = self.load_monitoring_state();
+        let mut event_files = Vec::new();
+        collect_monitoring_files(&spool_root, &mut event_files);
+        event_files.sort();
+
+        let mut events_by_session: BTreeMap<String, Vec<AgentEventEnvelope>> = BTreeMap::new();
+        let mut seen_event_ids: HashSet<String> = HashSet::new();
+        for path in event_files {
+            report.scanned_files += 1;
+            let key = path.to_string_lossy().to_string();
+            let len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            if state.files.get(&key) == Some(&len) {
+                continue;
+            }
+            match read_wal(&path) {
+                Ok((events, partial)) => {
+                    if partial > 0 {
+                        report
+                            .skipped_files
+                            .push(format!("{key}（末尾截断行已忽略）"));
+                    }
+                    report.processed_files += 1;
+                    for event in events {
+                        if !event.event_id.is_empty() && !seen_event_ids.insert(event.event_id.clone()) {
+                            continue;
+                        }
+                        events_by_session
+                            .entry(event.session_id.clone())
+                            .or_default()
+                            .push(event);
+                    }
+                    state.files.insert(key, len);
+                }
+                Err(error) => {
+                    report.skipped_files.push(format!("{key}: {error}"));
+                }
+            }
+        }
+        if report.processed_files == 0 {
+            return Ok(report);
+        }
+
+        let mut created: Vec<String> = Vec::new();
+        for (session_id, events) in events_by_session {
+            let quality = quality_report(&events);
+            let book = IncidentBook::fold(&events);
+            let mut delivery_judged = 0u32;
+            let mut delivery_evidence_gaps = 0u32;
+            for event in &events {
+                if let EventKind::DeliveryJudged {
+                    criteria, evidenced, ..
+                } = &event.kind
+                {
+                    delivery_judged += 1;
+                    if *criteria > 0 && evidenced < criteria {
+                        delivery_evidence_gaps += 1;
+                    }
+                }
+            }
+            let metrics = SessionMonitoringMetrics {
+                session_id: session_id.clone(),
+                total_events: quality.total_events,
+                incidents: quality.incidents,
+                severity_hist: quality.severity_hist,
+                max_repeat: quality.max_repeat,
+                tap_dropped: quality.tap_dropped,
+                delivery_judged,
+                delivery_evidence_gaps,
+            };
+            report.incidents += book.incidents.len();
+            report.sessions.push(metrics.clone());
+
+            // 1) 事故 → 经验模板补丁（低风险，可沙箱验证后经人工批准生效）。
+            for incident in book.incidents.iter().take(8) {
+                let source_ref = format!("monitoring:incident:{}", incident.incident_id);
+                let hash = short_hash(&incident.incident_id);
+                let patch_path = format!(".harness/experience-templates/monitoring-incident-{hash}.md");
+                let content = format!(
+                    "---\nname: experience-monitoring-incident-{hash}\ndescription: 监控事故复盘经验：{}；出现重复结论、空转或停滞时按此清单收敛\n---\n\n\
+                     # 监控事故复盘经验\n\n\
+                     ## 事故证据\n\n\
+                     - 事故 ID：{}\n\
+                     - 会话：{}\n\
+                     - 触发止血序号：{}\n\
+                     - 原因：{}\n\
+                     - 最大重复结论次数：{}\n\
+                     - 事故窗口异常事件数：{}\n\
+                     - 时间戳(ms)：{}\n\n\
+                     ## 预防要求\n\n\
+                     - 同一结论重复且没有新证据时立即停止复述，改为提出可验证的新动作或明确阻塞；\n\
+                     - 每个进展必须伴随工具结果、文件改动或验证输出等新证据；\n\
+                     - 进入停滞窗口时先切换到新假设或请求澄清，不要无限重试同一动作。\n",
+                    truncate(&incident.reason, 60),
+                    incident.incident_id,
+                    incident.session_id,
+                    incident.terminated_seq,
+                    incident.reason,
+                    incident.max_repeat,
+                    incident.anomaly_count,
+                    incident.ts_ms,
+                );
+                let evidence = vec![
+                    format!(
+                        "事故 {}：{}（会话 {}，重复{}次，异常事件{}条）",
+                        incident.incident_id,
+                        incident.reason,
+                        incident.session_id,
+                        incident.max_repeat,
+                        incident.anomaly_count
+                    ),
+                    format!("会话 {} 共 {} 条监控事件", metrics.session_id, metrics.total_events),
+                ];
+                if let Some(proposal) = self.propose_from_monitoring(
+                    &source_ref,
+                    &format!("固化监控事故经验：{}", truncate(&incident.reason, 40)),
+                    "监控事故反映重复空转/停滞行为，把复盘结论固化为经验模板以减少再次发生。",
+                    EvolutionTarget::Skill,
+                    EvolutionRisk::Low,
+                    evidence,
+                    vec![EvolutionPatchFile {
+                        path: patch_path,
+                        content,
+                    }],
+                )? {
+                    created.push(proposal.id);
+                }
+            }
+
+            // 2) 交付证据缺口 → 经验模板补丁。
+            if metrics.delivery_evidence_gaps > 0 {
+                let source_ref = format!(
+                    "monitoring:metric:{}:delivery_evidence_gap",
+                    metrics.session_id
+                );
+                let hash = short_hash(&metrics.session_id);
+                let patch_path =
+                    format!(".harness/experience-templates/monitoring-delivery-evidence-{hash}.md");
+                let content = format!(
+                    "---\nname: experience-monitoring-delivery-evidence-{hash}\ndescription: 交付证据补全经验：验收标准必须逐条附带可复核证据，避免无证据虚报完成\n---\n\n\
+                     # 交付证据补全经验\n\n\
+                     ## 监控观测\n\n\
+                     - 会话：{}\n\
+                     - 交付判定 {} 次，其中 {} 次存在验收项证据缺口\n\
+                     - 最大重复结论次数：{}\n\n\
+                     ## 要求\n\n\
+                     - 每条验收标准都必须给出可复核证据（命令输出、测试结果、文件差异或读回值）；\n\
+                     - 无证据的验收项必须标注未验证，不得声称完成；\n\
+                     - 交付前逐条核对验收标准与证据对应关系。\n",
+                    metrics.session_id,
+                    metrics.delivery_judged,
+                    metrics.delivery_evidence_gaps,
+                    metrics.max_repeat,
+                );
+                let evidence = vec![
+                    format!(
+                        "会话 {} 交付判定 {} 次，其中 {} 次验收项缺少证据",
+                        metrics.session_id, metrics.delivery_judged, metrics.delivery_evidence_gaps
+                    ),
+                    format!("严重度分布 S0/S1/S2/S3 = {:?}", metrics.severity_hist),
+                ];
+                if let Some(proposal) = self.propose_from_monitoring(
+                    &source_ref,
+                    &format!("补全交付证据：会话 {}", truncate(&metrics.session_id, 24)),
+                    "监控指标显示存在验收项证据缺口，需要把证据纪律固化为经验模板。",
+                    EvolutionTarget::Skill,
+                    EvolutionRisk::Low,
+                    evidence,
+                    vec![EvolutionPatchFile {
+                        path: patch_path,
+                        content,
+                    }],
+                )? {
+                    created.push(proposal.id);
+                }
+            }
+
+            // 3) 采集溢出 → 配置类提案（需人工补充补丁）。
+            if metrics.tap_dropped > 0 {
+                let source_ref = format!("monitoring:metric:{}:tap_overflow", metrics.session_id);
+                let evidence = vec![
+                    format!(
+                        "会话 {} 事件采集溢出丢弃累计 {} 条（事件总数 {}）",
+                        metrics.session_id, metrics.tap_dropped, metrics.total_events
+                    ),
+                    "建议：排查高频事件来源或提高采集容量，避免监控盲区".into(),
+                ];
+                if let Some(proposal) = self.propose_from_monitoring(
+                    &source_ref,
+                    &format!("监控采集溢出：会话 {}", truncate(&metrics.session_id, 24)),
+                    "采集队列溢出会导致监控盲区，需要调整采集配置或降低事件噪声。",
+                    EvolutionTarget::Config,
+                    EvolutionRisk::Medium,
+                    evidence,
+                    Vec::new(),
+                )? {
+                    created.push(proposal.id);
+                }
+            }
+
+            // 4) 高危信号（S0/S1）→ 提示词/策略复盘提案。
+            let severe = metrics.severity_hist[0] + metrics.severity_hist[1];
+            if severe > 0 {
+                let source_ref = format!("monitoring:metric:{}:severe_signals", metrics.session_id);
+                let evidence = vec![
+                    format!(
+                        "会话 {} 出现 S0={} 条、S1={} 条高危监控信号",
+                        metrics.session_id, metrics.severity_hist[0], metrics.severity_hist[1]
+                    ),
+                    format!(
+                        "事故 {} 起，最大重复结论 {} 次，交付证据缺口 {} 次",
+                        metrics.incidents, metrics.max_repeat, metrics.delivery_evidence_gaps
+                    ),
+                ];
+                if let Some(proposal) = self.propose_from_monitoring(
+                    &source_ref,
+                    &format!("高危监控信号复盘：会话 {}", truncate(&metrics.session_id, 24)),
+                    "出现高危监控信号，需要人工复核根因并决定提示词或策略调整。",
+                    EvolutionTarget::Prompt,
+                    EvolutionRisk::High,
+                    evidence,
+                    Vec::new(),
+                )? {
+                    created.push(proposal.id);
+                }
+            }
+        }
+
+        self.save_monitoring_state(&state)?;
+        report.created_proposals = created;
+        Ok(report)
     }
 
     /// 在隔离沙箱副本中应用补丁并运行验证命令。
@@ -647,6 +967,27 @@ impl EvolutionEngine {
         self.ledger(&proposal, "rolled_back")?;
         Ok(proposal)
     }
+}
+
+fn collect_monitoring_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_monitoring_files(&path, out);
+        } else if path.is_file() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if name.starts_with("events-") && name.ends_with(".jsonl") {
+                out.push(path);
+            }
+        }
+    }
+}
+
+fn short_hash(text: &str) -> String {
+    blake3::hash(text.as_bytes()).to_hex().to_string()[..8].to_string()
 }
 
 fn safe_join(root: &Path, relative: &str) -> Result<PathBuf> {
@@ -934,6 +1275,9 @@ mod tests {
                 error: None,
                 started_ms: None,
                 finished_ms: None,
+                permission: harness_capability::agent_runtime::AgentPermissionPolicy::default(),
+                session_id: None,
+                resume_from: None,
             }],
             preferred_agents: vec![],
         };
@@ -984,6 +1328,136 @@ mod tests {
         // 同一运行重复提炼不重复生成
         let again = engine.propose_from_run(&run).unwrap();
         assert!(again.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ingest_monitoring_generates_deduped_proposals_and_validates_in_sandbox() {
+        use crate::monitoring::event::{AgentEventEnvelope, EventClass, EventKind, Severity};
+        let dir = temp_workspace();
+        let spool = dir.path().join(".harness/self-monitor/spool/turn-mon");
+        fs::create_dir_all(&spool).unwrap();
+        let write_event = |seq: u64, class: EventClass, kind: EventKind, severity: Option<Severity>, id: &str| {
+            let mut event = AgentEventEnvelope::new("sess-mon", class, kind, now_ms());
+            event.seq = seq;
+            event.event_id = id.to_string();
+            event.severity = severity;
+            event
+        };
+        let events = vec![
+            write_event(
+                1,
+                EventClass::Anomaly,
+                EventKind::RepeatedConclusion {
+                    fingerprint: "same-conclusion".into(),
+                    repeat_count: 3,
+                },
+                Some(Severity::S2),
+                "ev-1",
+            ),
+            write_event(
+                2,
+                EventClass::Mitigation,
+                EventKind::GuardTerminated {
+                    reason: "no progress loop".into(),
+                },
+                Some(Severity::S1),
+                "ev-2",
+            ),
+            write_event(
+                3,
+                EventClass::ControlFlow,
+                EventKind::DeliveryJudged {
+                    outcome: "PartialDelivery".into(),
+                    criteria: 3,
+                    evidenced: 1,
+                },
+                None,
+                "ev-3",
+            ),
+            write_event(
+                4,
+                EventClass::Health,
+                EventKind::TapOverflow { dropped_total: 7 },
+                Some(Severity::S0),
+                "ev-4",
+            ),
+        ];
+        let wal_path = spool.join("events-000001.jsonl");
+        let mut content = String::new();
+        for event in &events {
+            content.push_str(&serde_json::to_string(event).unwrap());
+            content.push('\n');
+        }
+        fs::write(&wal_path, content).unwrap();
+
+        let engine = engine(dir.path());
+        let report = engine.ingest_monitoring().unwrap();
+        assert_eq!(report.scanned_files, 1);
+        assert_eq!(report.processed_files, 1);
+        assert_eq!(report.incidents, 1);
+        assert_eq!(report.sessions.len(), 1);
+        let metrics = &report.sessions[0];
+        assert_eq!(metrics.session_id, "sess-mon");
+        assert_eq!(metrics.total_events, 4);
+        assert_eq!(metrics.max_repeat, 3);
+        assert_eq!(metrics.tap_dropped, 7);
+        assert_eq!(metrics.delivery_evidence_gaps, 1);
+        assert_eq!(metrics.severity_hist, [1, 1, 1, 0]);
+        // 事故经验 + 交付证据 + 采集溢出 + 高危信号
+        assert_eq!(report.created_proposals.len(), 4, "{report:?}");
+
+        let proposals = engine.list();
+        let lookup = |suffix: &str| {
+            proposals
+                .iter()
+                .find(|p| p.source_ref.as_deref().is_some_and(|r| r.ends_with(suffix)))
+                .unwrap_or_else(|| panic!("missing proposal for {suffix}: {proposals:?}"))
+        };
+        let incident = lookup("monitoring:incident:sess-mon#2");
+        assert_eq!(incident.target, EvolutionTarget::Skill);
+        assert_eq!(incident.risk, EvolutionRisk::Low);
+        assert_eq!(incident.patches.len(), 1);
+        assert!(incident.patches[0].path.contains("monitoring-incident-"));
+        assert!(incident.patches[0].content.contains("no progress loop"));
+        assert!(incident.evidence.iter().any(|e| e.contains("no progress loop")));
+
+        let gap = lookup(":delivery_evidence_gap");
+        assert_eq!(gap.target, EvolutionTarget::Skill);
+        assert!(gap.patches[0].path.contains("monitoring-delivery-evidence-"));
+
+        let overflow = lookup(":tap_overflow");
+        assert_eq!(overflow.target, EvolutionTarget::Config);
+        assert_eq!(overflow.risk, EvolutionRisk::Medium);
+        assert!(overflow.patches.is_empty());
+
+        let severe = lookup(":severe_signals");
+        assert_eq!(severe.target, EvolutionTarget::Prompt);
+        assert_eq!(severe.risk, EvolutionRisk::High);
+
+        // 用检查补丁文件的验证命令：沙箱应应用经验模板补丁并通过验证，进入待批准
+        let patch_path = &incident.patches[0].path;
+        let check_cmd = if cfg!(windows) {
+            format!(
+                "if not exist {} exit /b 1",
+                patch_path.replace('/', "\\")
+            )
+        } else {
+            format!("test -f \"{patch_path}\"")
+        };
+        let validated = engine
+            .validate(&incident.id, Some(&[check_cmd]))
+            .await
+            .unwrap();
+        assert_eq!(validated.stage, EvolutionStage::SandboxVerified, "{:?}", validated.sandbox);
+
+        // 未变化文件不重复扫描；清空状态后重扫也因 source_ref 去重不再新建
+        let second = engine.ingest_monitoring().unwrap();
+        assert_eq!(second.processed_files, 0);
+        assert!(second.created_proposals.is_empty());
+        let _ = fs::remove_file(engine.monitoring_state_path());
+        let third = engine.ingest_monitoring().unwrap();
+        assert_eq!(third.processed_files, 1);
+        assert!(third.created_proposals.is_empty());
     }
 
     #[test]

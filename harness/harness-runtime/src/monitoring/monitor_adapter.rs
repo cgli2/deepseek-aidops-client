@@ -23,6 +23,8 @@ pub struct MonitorTurn {
     registration: Option<Observation>,
     writer: Option<tokio::task::JoinHandle<()>>,
     spool: Option<PathBuf>,
+    /// 关联工作区：回合结束后把监控事故/指标自动接入 EvolutionEngine。
+    workspace: Option<PathBuf>,
     turn: String,
     session: String,
     guard: HotGuard,
@@ -38,13 +40,15 @@ impl MonitorTurn {
         let enabled = harness_core::tuning::self_monitor_enabled().unwrap_or(config.enabled);
         // 模式开关：UI「参数配置」页写入的进程级模式优先于配置文件 `[self_monitor].mode`。
         let mode = harness_core::tuning::self_monitor_mode().unwrap_or_else(|| config.mode.clone());
+        let workspace = ctx.try_get::<Workspace>().map(|w| w.root().to_path_buf());
         let mut state = Self { tap: None, registration: None, writer: None, spool: None,
+            workspace,
             turn: uuid::Uuid::new_v4().to_string(), session: log.id().to_string(),
             guard: HotGuard::new(config.repeat_stop.clamp(2, 64) - 1),
             protect: enabled && mode == "protect", evidence: 0, sidecar: config.sidecar };
         if !enabled || mode == "off" { return state; }
-        let Some(workspace) = ctx.try_get::<Workspace>() else { return state; };
-        let spool = workspace.root().join(".harness/self-monitor/spool").join(&state.turn);
+        let Some(workspace) = state.workspace.clone() else { return state; };
+        let spool = workspace.join(".harness/self-monitor/spool").join(&state.turn);
         let (tap, rx) = EventTap::new(super::tap::DEFAULT_TAP_CAPACITY);
         match super::wal::spawn_wal_writer(&spool, rx) {
             Ok((writer, _stats)) => {
@@ -101,6 +105,7 @@ impl Drop for MonitorTurn {
         self.tap.take();
         let Some(writer) = self.writer.take() else { return; };
         let spool = self.spool.take();
+        let workspace = self.workspace.take();
         let sidecar = self.sidecar;
         tokio::spawn(async move {
             if tokio::time::timeout(std::time::Duration::from_secs(2), writer).await.is_err() {
@@ -109,6 +114,20 @@ impl Drop for MonitorTurn {
             }
             if sidecar {
                 if let Some(spool) = spool { super::observer::supervise(spool).await; }
+            }
+            // 自动把监控事故与质量指标接入演进引擎（仅生成提案，沙箱验证与人工批准仍需后续步骤）。
+            if let Some(workspace) = workspace {
+                let engine = crate::ade::EvolutionEngine::new(workspace);
+                match engine.ingest_monitoring() {
+                    Ok(report) if !report.created_proposals.is_empty() => tracing::info!(
+                        created = report.created_proposals.len(),
+                        incidents = report.incidents,
+                        sessions = report.sessions.len(),
+                        "monitoring incidents/metrics ingested into evolution proposals"
+                    ),
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(%error, "monitoring evolution ingest failed"),
+                }
             }
         });
     }

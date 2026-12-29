@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use harness_capability::agent_runtime::{
-    AgentEventSink, AgentRunOutcome, AgentRuntimeDescriptor, AgentRuntimeEvent, AgentTaskRequest,
-    ExternalAgentRuntime,
+    AgentEventSink, AgentPermissionMode, AgentRunOutcome, AgentRuntimeDescriptor,
+    AgentRuntimeEvent, AgentRuntimeKind, AgentTaskRequest, ExternalAgentRuntime,
 };
 use harness_core::error::{Error, Result};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -38,8 +38,41 @@ impl CliRuntime {
         }
     }
 
-    fn build_args(&self, request: &AgentTaskRequest) -> Vec<String> {
-        let mut args = self.spec.args.clone();
+    pub(crate) fn build_args(&self, request: &AgentTaskRequest) -> Vec<String> {
+        let permission = permission_value(&self.descriptor.kind, request.permission.mode);
+        let allowed = request.permission.allowed_tools.join(",");
+        let disallowed = request.permission.disallowed_tools.join(",");
+        let session = request.resume_session.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let mut args = Vec::new();
+        let mut index = 0;
+        while index < self.spec.args.len() {
+            let arg = &self.spec.args[index];
+            // 可选工具清单为空时，成对跳过 `--allowed-tools {allowed_tools}` 等参数，避免悬空 flag。
+            let next_optional_empty = self
+                .spec
+                .args
+                .get(index + 1)
+                .map(|next| {
+                    (next == "{allowed_tools}" && allowed.is_empty())
+                        || (next == "{disallowed_tools}" && disallowed.is_empty())
+                })
+                .unwrap_or(false);
+            if next_optional_empty && arg.starts_with("--") {
+                index += 2;
+                continue;
+            }
+            if let Some(expanded) = expand_arg(arg, permission, &allowed, &disallowed, session) {
+                args.push(expanded);
+            }
+            index += 1;
+        }
+        if let Some(session) = session {
+            for arg in &self.spec.resume_args {
+                if let Some(expanded) = expand_arg(arg, permission, &allowed, &disallowed, Some(session)) {
+                    args.push(expanded);
+                }
+            }
+        }
         if let Some(model) = request.model.as_deref().filter(|m| !m.trim().is_empty()) {
             // 通用模型透传：多数 CLI 遵循 `--model`，未识别的命令可通过 .harness/agents.json 覆盖参数。
             args.push("--model".into());
@@ -50,6 +83,53 @@ impl CliRuntime {
         }
         args
     }
+}
+
+/// 权限档位到各产品 CLI 参数的映射。
+pub(crate) fn permission_value(kind: &AgentRuntimeKind, mode: AgentPermissionMode) -> &'static str {
+    match kind {
+        AgentRuntimeKind::Codex => match mode {
+            AgentPermissionMode::ReadOnly => "read-only",
+            AgentPermissionMode::WorkspaceWrite => "workspace-write",
+            AgentPermissionMode::FullAccess => "danger-full-access",
+        },
+        AgentRuntimeKind::ClaudeCode => match mode {
+            AgentPermissionMode::ReadOnly => "default",
+            AgentPermissionMode::WorkspaceWrite => "acceptEdits",
+            AgentPermissionMode::FullAccess => "bypassPermissions",
+        },
+        AgentRuntimeKind::Qoder
+        | AgentRuntimeKind::WorkBuddy
+        | AgentRuntimeKind::OpenCode
+        | AgentRuntimeKind::Custom => match mode {
+            AgentPermissionMode::ReadOnly => "default",
+            AgentPermissionMode::WorkspaceWrite => "accept_edits",
+            AgentPermissionMode::FullAccess => "bypass_permissions",
+        },
+    }
+}
+
+fn expand_arg(
+    arg: &str,
+    permission: &str,
+    allowed: &str,
+    disallowed: &str,
+    session: Option<&str>,
+) -> Option<String> {
+    if arg == "{allowed_tools}" && allowed.is_empty() {
+        return None;
+    }
+    if arg == "{disallowed_tools}" && disallowed.is_empty() {
+        return None;
+    }
+    let mut out = arg
+        .replace("{permission}", permission)
+        .replace("{allowed_tools}", allowed)
+        .replace("{disallowed_tools}", disallowed);
+    if let Some(session) = session {
+        out = out.replace("{session}", session);
+    }
+    Some(out)
 }
 
 #[async_trait]
@@ -127,6 +207,11 @@ impl CliRuntime {
         sink(AgentRuntimeEvent::Status {
             message: format!("已启动 {}", self.descriptor.display_name),
         });
+        if request.resume_session.is_some() && self.spec.resume_args.is_empty() {
+            sink(AgentRuntimeEvent::Status {
+                message: "该 Agent CLI 未配置 resume_args，将按新会话执行".into(),
+            });
+        }
 
         let stdout = child
             .stdout
@@ -246,6 +331,7 @@ impl CliRuntime {
             None => String::new(),
         };
 
+        let session_id = session_id.or_else(|| request.resume_session.clone());
         let summary_text = summary.unwrap_or_else(|| text_accum.trim().to_string());
         let ok = !timed_out
             && !cancelled
@@ -318,14 +404,31 @@ pub(crate) async fn collect_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harness_capability::agent_runtime::AgentPermissionPolicy;
     use crate::detect::home_dir;
 
     fn make_runtime(program: &str, args: Vec<&str>, delivery: PromptDelivery) -> Option<CliRuntime> {
+        make_runtime_full(
+            AgentRuntimeKind::Custom,
+            program,
+            args,
+            delivery,
+            vec![],
+        )
+    }
+
+    fn make_runtime_full(
+        kind: AgentRuntimeKind,
+        program: &str,
+        args: Vec<&str>,
+        delivery: PromptDelivery,
+        resume_args: Vec<&str>,
+    ) -> Option<CliRuntime> {
         let resolved = crate::detect::resolve_program(program)?;
         let descriptor = AgentRuntimeDescriptor {
             id: "test".into(),
             display_name: "Test".into(),
-            kind: harness_capability::agent_runtime::AgentRuntimeKind::Custom,
+            kind,
             protocol: harness_capability::agent_runtime::AgentProtocol::Cli,
             command: resolved.to_string_lossy().to_string(),
             available: true,
@@ -340,6 +443,7 @@ mod tests {
                 program: program.into(),
                 args: args.into_iter().map(ToString::to_string).collect(),
                 prompt_delivery: delivery,
+                resume_args: resume_args.into_iter().map(ToString::to_string).collect(),
             },
             resolved,
         ))
@@ -356,6 +460,7 @@ mod tests {
             model: None,
             timeout_secs: Some(10),
             resume_session: None,
+            permission: AgentPermissionPolicy::default(),
         }
     }
 
@@ -398,4 +503,75 @@ mod tests {
         assert!(!outcome.ok);
         assert!(outcome.stderr_tail.contains("超时"), "{}", outcome.stderr_tail);
     }
+    #[test]
+    fn build_args_expands_permission_and_resume_placeholders() {
+        let rt = make_runtime_full(
+            AgentRuntimeKind::Qoder,
+            "cmd",
+            vec!["-p", "--permission-mode", "{permission}", "--allowed-tools", "{allowed_tools}"],
+            PromptDelivery::Stdin,
+            vec!["--resume", "{session}"],
+        );
+        let Some(rt) = rt else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = request(dir.path().to_path_buf(), "do it");
+        req.permission = AgentPermissionPolicy {
+            mode: AgentPermissionMode::ReadOnly,
+            auto_approve_tools: false,
+            allowed_tools: vec!["read_file".into()],
+            disallowed_tools: vec![],
+        };
+        req.resume_session = Some("sess-42".into());
+        let args = rt.build_args(&req);
+        assert_eq!(
+            args,
+            vec![
+                "-p",
+                "--permission-mode",
+                "default",
+                "--allowed-tools",
+                "read_file",
+                "--resume",
+                "sess-42"
+            ]
+        );
+
+        let codex = make_runtime_full(
+            AgentRuntimeKind::Codex,
+            "cmd",
+            vec!["exec", "-s", "{permission}", "-"],
+            PromptDelivery::Stdin,
+            vec![],
+        );
+        if let Some(codex) = codex {
+            let mut req = request(dir.path().to_path_buf(), "p");
+            req.permission = AgentPermissionPolicy::with_mode(AgentPermissionMode::FullAccess);
+            let args = codex.build_args(&req);
+            assert!(args.contains(&"danger-full-access".to_string()), "{args:?}");
+            assert!(!args.iter().any(|a| a.contains("{session}")));
+        }
+        assert_eq!(
+            permission_value(&AgentRuntimeKind::ClaudeCode, AgentPermissionMode::WorkspaceWrite),
+            "acceptEdits"
+        );
+    }
+
+    #[test]
+    fn build_args_skips_empty_optional_tool_placeholders() {
+        let rt = make_runtime_full(
+            AgentRuntimeKind::Custom,
+            "cmd",
+            vec!["run", "{allowed_tools}", "--permission-mode", "{permission}"],
+            PromptDelivery::Stdin,
+            vec![],
+        );
+        let Some(rt) = rt else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(dir.path().to_path_buf(), "p");
+        let args = rt.build_args(&req);
+        assert_eq!(args[0], "run");
+        assert!(args.contains(&"--permission-mode".to_string()));
+        assert!(!args.iter().any(|a| a == "{allowed_tools}" || a.is_empty()));
+    }
+
 }

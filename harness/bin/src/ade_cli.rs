@@ -1,7 +1,7 @@
 //! `aidops-desktop ade ...` 命令行入口：无 GUI 也能完成头（澄清/评审/技能）、
 //! 中（派发外部 Agent）、尾（最小审查单元验收）与自我进化提案全流程。
 
-use harness_capability::agent_runtime::AgentRuntimeSet;
+use harness_capability::agent_runtime::{AgentPermissionMode, AgentPermissionPolicy, AgentRuntimeSet};
 use harness_core::error::{Error, Result};
 use harness_runtime::ade::{
     AdeOrchestrator, AdeStore, EvolutionEngine, EvolutionPatchFile, EvolutionRisk, EvolutionTarget,
@@ -18,6 +18,7 @@ pub enum AdeCommand {
         raw: String,
         auto_answer: bool,
         json: bool,
+        permission: Option<AgentPermissionMode>,
     },
     Runs {
         json: bool,
@@ -79,6 +80,9 @@ pub enum EvolveCommand {
     Rollback {
         proposal_id: String,
     },
+    IngestMonitoring {
+        json: bool,
+    },
 }
 
 pub fn parse(args: &[String]) -> std::result::Result<Option<AdeCommand>, String> {
@@ -87,56 +91,80 @@ pub fn parse(args: &[String]) -> std::result::Result<Option<AdeCommand>, String>
     }
     let usage = "用法:\n\
       aidops-desktop ade agents [--json]\n\
-      aidops-desktop ade start <需求文本...> [--auto-answer] [--json]\n\
+      aidops-desktop ade start <需求文本...> [--auto-answer] [--json] [--permission read_only|workspace_write|full_access]\n\
       aidops-desktop ade runs [--json]\n\
       aidops-desktop ade show <run_id>\n\
       aidops-desktop ade answer <run_id> --defaults | <qid=answer...>\n\
       aidops-desktop ade review <run_id> <unit_id> <approve|reject> [备注...]\n\
       aidops-desktop ade rework <run_id> [说明...]\n\
-      aidops-desktop ade evolve <list|propose|from-run|validate|approve|reject|apply|rollback> ...";
+      aidops-desktop ade evolve <list|propose|from-run|validate|approve|reject|apply|rollback|ingest-monitoring> ...";
     let rest: Vec<String> = args.iter().skip(2).cloned().collect();
     let Some(cmd) = rest.first().map(String::as_str) else {
         return Err(usage.to_string());
     };
     let tail: Vec<String> = rest.iter().skip(1).cloned().collect();
-    // 长命令里 `--` 之后的内容一律视为正文，避免需求文本被误当 flag。
-    let split_flags = |tokens: &[String]| -> (Vec<String>, Vec<String>, Option<Vec<String>>) {
-        let mut flags = Vec::new();
-        let mut positionals = Vec::new();
-        let mut after_dashdash = None;
-        let mut iter = tokens.iter();
-        while let Some(token) = iter.next() {
-            if let Some(text) = token.strip_prefix("--ctx=") {
-                flags.push(format!("--ctx={text}"));
-            } else if token == "--" {
-                after_dashdash = Some(iter.cloned().collect::<Vec<String>>());
-                break;
-            } else if token.starts_with("--") {
-                flags.push(token.clone());
-            } else {
-                positionals.push(token.clone());
-            }
-        }
-        (flags, positionals, after_dashdash)
-    };
     let has = |flags: &[String], name: &str| flags.iter().any(|f| f == name);
     match cmd {
         "agents" => Ok(Some(AdeCommand::Agents {
             json: has(&tail, "--json"),
         })),
         "start" => {
-            let (flags, mut positionals, after) = split_flags(&tail);
-            if let Some(rest) = after {
-                positionals.extend(rest);
+            let mut raw_parts: Vec<String> = Vec::new();
+            let mut auto_answer = false;
+            let mut json = false;
+            let mut permission = None;
+            let mut idx = 0;
+            let mut after_dashdash = false;
+            while idx < tail.len() {
+                let token = &tail[idx];
+                if !after_dashdash {
+                    if token == "--" {
+                        after_dashdash = true;
+                        idx += 1;
+                        continue;
+                    }
+                    if token == "--auto-answer" {
+                        auto_answer = true;
+                        idx += 1;
+                        continue;
+                    }
+                    if token == "--json" {
+                        json = true;
+                        idx += 1;
+                        continue;
+                    }
+                    if token == "--permission" {
+                        let value = tail
+                            .get(idx + 1)
+                            .ok_or("--permission 需要值（read_only/workspace_write/full_access）")?;
+                        permission = Some(
+                            AgentPermissionMode::parse(value)
+                                .ok_or_else(|| format!("未知权限模式: {value}"))?,
+                        );
+                        idx += 2;
+                        continue;
+                    }
+                    if let Some(value) = token.strip_prefix("--permission=") {
+                        permission = Some(
+                            AgentPermissionMode::parse(value)
+                                .ok_or_else(|| format!("未知权限模式: {value}"))?,
+                        );
+                        idx += 1;
+                        continue;
+                    }
+                }
+                raw_parts.push(token.clone());
+                idx += 1;
             }
-            let raw = positionals.join(" ");
+            let raw = raw_parts.join(" ");
             if raw.trim().is_empty() {
                 return Err("start 需要需求文本".into());
             }
             Ok(Some(AdeCommand::Start {
                 raw,
-                auto_answer: has(&flags, "--auto-answer"),
-                json: has(&flags, "--json"),
+                auto_answer,
+                json,
+                permission,
             }))
         }
         "runs" => Ok(Some(AdeCommand::Runs {
@@ -312,6 +340,9 @@ fn parse_evolve(tokens: &[String]) -> std::result::Result<AdeCommand, String> {
         "rollback" => EvolveCommand::Rollback {
             proposal_id: tail.first().cloned().ok_or("rollback 需要 proposal_id")?,
         },
+        "ingest-monitoring" | "ingest" => EvolveCommand::IngestMonitoring {
+            json: tail.iter().any(|t| t == "--json"),
+        },
         other => return Err(format!("未知 evolve 子命令: {other}")),
     };
     Ok(AdeCommand::Evolve { sub: sub_cmd })
@@ -357,7 +388,14 @@ pub async fn run(ctx: &harness_core::AppContext, command: AdeCommand) -> Result<
             raw,
             auto_answer,
             json,
+            permission,
         } => {
+            let orchestrator = match permission {
+                Some(mode) => {
+                    orchestrator.with_permission(AgentPermissionPolicy::with_mode(mode))
+                }
+                None => orchestrator,
+            };
             let mut run = orchestrator.start(&raw, None).await?;
             if run.status == RunStatus::NeedsClarification && auto_answer {
                 let answers: Vec<(String, String)> = run
@@ -564,6 +602,39 @@ async fn run_evolve(workspace: &std::path::Path, store: &AdeStore, sub: EvolveCo
             let proposal = engine.rollback(&proposal_id)?;
             print_json(&proposal)?;
         }
+        EvolveCommand::IngestMonitoring { json } => {
+            let report = engine.ingest_monitoring()?;
+            if json {
+                print_json(&report)?;
+            } else {
+                println!(
+                    "监控接入：扫描 {} 文件、处理 {}、会话 {}、事故 {}、新增提案 {}",
+                    report.scanned_files,
+                    report.processed_files,
+                    report.sessions.len(),
+                    report.incidents,
+                    report.created_proposals.len()
+                );
+                for session in &report.sessions {
+                    println!(
+                        "- 会话 {}：事件 {}，事故 {}，最大重复 {}，采集溢出 {}，交付证据缺口 {}/{}",
+                        session.session_id,
+                        session.total_events,
+                        session.incidents,
+                        session.max_repeat,
+                        session.tap_dropped,
+                        session.delivery_evidence_gaps,
+                        session.delivery_judged
+                    );
+                }
+                for id in &report.created_proposals {
+                    println!("  新提案：{id}");
+                }
+                for skipped in &report.skipped_files {
+                    println!("  跳过：{skipped}");
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -669,6 +740,24 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+        match parse(&args(&[
+            "ade",
+            "start",
+            "实现导出",
+            "--permission",
+            "read_only",
+            "--json",
+        ]))
+        .unwrap()
+        .unwrap()
+        {
+            AdeCommand::Start { raw, permission, json, .. } => {
+                assert_eq!(raw, "实现导出");
+                assert_eq!(permission, Some(AgentPermissionMode::ReadOnly));
+                assert!(json);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]
@@ -725,6 +814,14 @@ mod tests {
                 .unwrap(),
             AdeCommand::Evolve {
                 sub: EvolveCommand::Approve { .. }
+            }
+        ));
+        assert!(matches!(
+            parse(&args(&["ade", "evolve", "ingest-monitoring", "--json"]))
+                .unwrap()
+                .unwrap(),
+            AdeCommand::Evolve {
+                sub: EvolveCommand::IngestMonitoring { json: true }
             }
         ));
         match parse(&args(&[

@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use futures::future::join_all;
 use harness_capability::agent_runtime::{
-    AgentEventSink, AgentRole, AgentRuntimeEvent, AgentRuntimeSet, AgentTaskRequest,
+    AgentEventSink, AgentPermissionMode, AgentPermissionPolicy, AgentRole, AgentRuntimeEvent,
+    AgentRuntimeSet, AgentTaskRequest,
 };
 use harness_core::error::{Error, Result};
 use serde_json::json;
@@ -38,6 +39,7 @@ struct TaskResult {
     changed_files: Vec<String>,
     started_ms: Option<u64>,
     finished_ms: Option<u64>,
+    session_id: Option<String>,
 }
 
 pub struct AdeOrchestrator {
@@ -45,6 +47,7 @@ pub struct AdeOrchestrator {
     runtimes: Arc<dyn AgentRuntimeSet>,
     task_timeout_secs: u64,
     max_attempts: u32,
+    default_permission: AgentPermissionPolicy,
 }
 
 impl AdeOrchestrator {
@@ -59,17 +62,29 @@ impl AdeOrchestrator {
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|v| *v > 0)
             .unwrap_or(DEFAULT_MAX_ATTEMPTS);
+        let default_permission = std::env::var("HARNESS_ADE_PERMISSION_MODE")
+            .ok()
+            .and_then(|value| AgentPermissionMode::parse(&value))
+            .map(AgentPermissionPolicy::with_mode)
+            .unwrap_or_default();
         Self {
             workspace: workspace.into(),
             runtimes,
             task_timeout_secs,
             max_attempts,
+            default_permission,
         }
     }
 
     pub fn with_limits(mut self, task_timeout_secs: u64, max_attempts: u32) -> Self {
         self.task_timeout_secs = task_timeout_secs.max(1);
         self.max_attempts = max_attempts.max(1);
+        self
+    }
+
+    /// 覆盖默认权限策略（透传给所有派发任务；单任务可在工作单中单独指定）。
+    pub fn with_permission(mut self, permission: AgentPermissionPolicy) -> Self {
+        self.default_permission = permission;
         self
     }
 
@@ -232,6 +247,9 @@ impl AdeOrchestrator {
                 error: None,
                 started_ms: None,
                 finished_ms: None,
+                permission: self.default_permission.clone(),
+                session_id: None,
+                resume_from: None,
             },
             WorkTask {
                 id: "t2".into(),
@@ -253,6 +271,9 @@ impl AdeOrchestrator {
                 error: None,
                 started_ms: None,
                 finished_ms: None,
+                permission: self.default_permission.clone(),
+                session_id: None,
+                resume_from: None,
             },
             WorkTask {
                 id: "t3".into(),
@@ -273,6 +294,9 @@ impl AdeOrchestrator {
                 error: None,
                 started_ms: None,
                 finished_ms: None,
+                permission: self.default_permission.clone(),
+                session_id: None,
+                resume_from: None,
             },
         ];
         WorkOrder {
@@ -501,6 +525,22 @@ impl AdeOrchestrator {
                 format!("补充说明：{}", note.trim())
             }
         );
+        // 优先续跑最近一次完成的编码任务会话（同 Agent 才会真正使用）。
+        let resume_from = run
+            .work_order
+            .tasks
+            .iter()
+            .rev()
+            .find(|task| task.state == TaskState::Done && task.role == AgentRole::Coding)
+            .map(|task| task.id.clone());
+        let rework_permission = run
+            .work_order
+            .tasks
+            .iter()
+            .rev()
+            .find(|task| task.state == TaskState::Done && task.role == AgentRole::Coding)
+            .map(|task| task.permission.clone())
+            .unwrap_or_else(|| self.default_permission.clone());
         run.work_order.tasks.push(WorkTask {
             id: task_id.clone(),
             title: "返工：按审查意见修正".into(),
@@ -517,6 +557,9 @@ impl AdeOrchestrator {
             error: None,
             started_ms: None,
             finished_ms: None,
+            permission: rework_permission,
+            session_id: None,
+            resume_from,
         });
         run.delivery = None;
         run.status = RunStatus::Running;
@@ -556,6 +599,7 @@ impl AdeOrchestrator {
         let mut attempts = 0u32;
         let mut last_error: Option<String> = None;
         let mut runtime_id: Option<String> = None;
+        let mut last_session: Option<String> = None;
         while attempts < self.max_attempts {
             attempts += 1;
             let Some(runtime) = self
@@ -576,6 +620,7 @@ impl AdeOrchestrator {
                     changed_files: vec![],
                     started_ms: Some(started_ms),
                     finished_ms: Some(now_ms()),
+                    session_id: None,
                 };
             };
             let descriptor = runtime.descriptor();
@@ -593,6 +638,7 @@ impl AdeOrchestrator {
                     changed_files: vec![],
                     started_ms: Some(started_ms),
                     finished_ms: Some(now_ms()),
+                    session_id: None,
                 };
             }
             {
@@ -621,6 +667,13 @@ impl AdeOrchestrator {
 
             let before = snapshot_changes(&self.workspace);
             let context_path = store.run_dir(run_id).join("context.md");
+            let resume_session = last_session.clone().or_else(|| {
+                task.resume_from
+                    .as_deref()
+                    .and_then(|id| work_order.task(id))
+                    .filter(|prev| prev.assignee.as_deref() == Some(descriptor.id.as_str()))
+                    .and_then(|prev| prev.session_id.clone())
+            });
             let request = AgentTaskRequest {
                 run_id: run_id.to_string(),
                 task_id: task.id.clone(),
@@ -630,7 +683,8 @@ impl AdeOrchestrator {
                 context_files: vec![context_path],
                 model: None,
                 timeout_secs: Some(self.task_timeout_secs),
-                resume_session: None,
+                resume_session,
+                permission: task.permission.clone(),
             };
             let agent_sink: AgentEventSink = {
                 let store = store.clone();
@@ -666,6 +720,7 @@ impl AdeOrchestrator {
                 })
             };
 
+            let request_resume_session = request.resume_session.clone();
             let outcome = runtime.run(request, agent_sink).await;
             let after = snapshot_changes(&self.workspace);
             let mut changed = changed_between(&before, &after);
@@ -689,6 +744,13 @@ impl AdeOrchestrator {
                 }
             }
             if let Ok(out) = outcome {
+                let session_id = out
+                    .session_id
+                    .clone()
+                    .or_else(|| request_resume_session.clone());
+                if session_id.is_some() {
+                    last_session = session_id.clone();
+                }
                 if out.ok {
                     let _guard = trace_lock.lock().unwrap();
                     let _ = store.append_trace(&TraceRecord {
@@ -703,6 +765,7 @@ impl AdeOrchestrator {
                             "attempt": attempts,
                             "changed_files": changed,
                             "artifacts": artifacts,
+                            "session_id": session_id,
                         }),
                     });
                     return TaskResult {
@@ -716,6 +779,7 @@ impl AdeOrchestrator {
                         changed_files: changed,
                         started_ms: Some(started_ms),
                         finished_ms: Some(now_ms()),
+                        session_id,
                     };
                 } else {
                     let message = if out.stderr_tail.trim().is_empty() {
@@ -754,6 +818,7 @@ impl AdeOrchestrator {
             changed_files: vec![],
             started_ms: Some(started_ms),
             finished_ms: Some(now_ms()),
+            session_id: last_session,
         }
     }
 }
@@ -858,6 +923,9 @@ fn apply_task_result(run: &mut AdeRun, context: &mut ContextBundle, result: &Tas
         task.changed_files = result.changed_files.clone();
         task.started_ms = result.started_ms;
         task.finished_ms = result.finished_ms;
+        if result.session_id.is_some() {
+            task.session_id = result.session_id.clone();
+        }
     }
     if result.state == TaskState::Done {
         let summary = result.summary.clone().unwrap_or_default();
@@ -1286,4 +1354,126 @@ mod tests {
         let (set, _) = mock_set(MockMode::SummaryOnly);
         assert!(set.runtime("codex").is_some());
     }
+    struct RecordingRuntime {
+        id: String,
+        calls: Arc<AtomicUsize>,
+        permissions: Arc<Mutex<Vec<AgentPermissionPolicy>>>,
+        resumes: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    #[async_trait]
+    impl ExternalAgentRuntime for RecordingRuntime {
+        fn descriptor(&self) -> AgentRuntimeDescriptor {
+            AgentRuntimeDescriptor {
+                id: self.id.clone(),
+                display_name: self.id.clone(),
+                kind: AgentRuntimeKind::Custom,
+                protocol: AgentProtocol::Cli,
+                command: self.id.clone(),
+                available: true,
+                version: None,
+                config_dir: None,
+                roles: vec![
+                    AgentRole::Planning,
+                    AgentRole::Coding,
+                    AgentRole::Testing,
+                    AgentRole::Review,
+                    AgentRole::Integration,
+                ],
+                detail: String::new(),
+            }
+        }
+
+        async fn run(
+            &self,
+            request: AgentTaskRequest,
+            sink: AgentEventSink,
+        ) -> Result<AgentRunOutcome> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.permissions.lock().unwrap().push(request.permission.clone());
+            self.resumes.lock().unwrap().push(request.resume_session.clone());
+            let dir = request.workspace.join("src");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("rec.rs"), format!("// call {call}\n")).unwrap();
+            sink(AgentRuntimeEvent::TextDelta {
+                text: format!("recorded call {call}"),
+            });
+            Ok(AgentRunOutcome {
+                ok: true,
+                summary: format!("recorded call {call}"),
+                session_id: Some("rec-sess".into()),
+                artifacts: vec![],
+                exit_code: Some(0),
+                stderr_tail: String::new(),
+            })
+        }
+    }
+
+    struct RecordingSet {
+        runtime: Arc<RecordingRuntime>,
+    }
+
+    impl AgentRuntimeSet for RecordingSet {
+        fn descriptors(&self) -> Vec<AgentRuntimeDescriptor> {
+            vec![self.runtime.descriptor()]
+        }
+
+        fn runtime(&self, id: &str) -> Option<Arc<dyn ExternalAgentRuntime>> {
+            (id == self.runtime.id).then(|| self.runtime.clone() as Arc<dyn ExternalAgentRuntime>)
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_and_resume_pass_through_to_agent_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime {
+            id: "rec".into(),
+            calls: Arc::new(AtomicUsize::new(0)),
+            permissions: Arc::new(Mutex::new(Vec::new())),
+            resumes: Arc::new(Mutex::new(Vec::new())),
+        });
+        let set = Arc::new(RecordingSet {
+            runtime: runtime.clone(),
+        });
+        let orchestrator = AdeOrchestrator::new(dir.path(), set)
+            .with_limits(5, 1)
+            .with_permission(AgentPermissionPolicy::with_mode(AgentPermissionMode::ReadOnly));
+        let run = orchestrator.start(ready_requirement_text(), None).await.unwrap();
+        assert_eq!(run.status, RunStatus::WaitingReview);
+        {
+            let permissions = runtime.permissions.lock().unwrap();
+            assert_eq!(permissions.len(), 3);
+            assert!(permissions.iter().all(|p| p.mode == AgentPermissionMode::ReadOnly));
+            let resumes = runtime.resumes.lock().unwrap();
+            assert!(resumes.iter().all(|session| session.is_none()));
+        }
+        assert!(run
+            .work_order
+            .tasks
+            .iter()
+            .all(|task| task.session_id.as_deref() == Some("rec-sess")));
+
+        let unit_id = run.delivery.as_ref().unwrap().units[0].id.clone();
+        orchestrator
+            .decide(
+                &run.run_id,
+                &unit_id,
+                ReviewDecision::Rejected {
+                    reason: "需要修正".into(),
+                    decided_ms: now_ms(),
+                },
+                None,
+            )
+            .unwrap();
+        let reworked = orchestrator.rework(&run.run_id, "请修正", None).await.unwrap();
+        assert_eq!(reworked.work_order.tasks.len(), 4);
+        assert_eq!(
+            reworked.work_order.tasks.last().unwrap().permission.mode,
+            AgentPermissionMode::ReadOnly
+        );
+        let resumes = runtime.resumes.lock().unwrap();
+        assert_eq!(resumes.len(), 4);
+        assert_eq!(resumes[3].as_deref(), Some("rec-sess"));
+    }
+
 }

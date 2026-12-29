@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use harness_capability::agent_runtime::{AgentPermissionMode, AgentPermissionPolicy};
 use harness_runtime::ade::{
     AdeOrchestrator, AdeRun, AdeStore, EvolutionEngine, EvolutionPatchFile,
     EvolutionStage, EvolutionTarget, ReviewDecision, ReviewVerdict, RunStatus, TaskState,
@@ -13,7 +14,7 @@ use super::theme::Palette;
 use super::*;
 
 enum AdeAction {
-    Start { raw: String, auto_answer: bool },
+    Start { raw: String, auto_answer: bool, permission: AgentPermissionMode },
     Answer { run_id: String, answers: Vec<(String, String)> },
     Decide { run_id: String, unit_id: String, decision: ReviewDecision },
     Rework { run_id: String, note: String },
@@ -24,6 +25,7 @@ enum AdeAction {
     Rollback { proposal_id: String },
     ProposeFromRun { run_id: String },
     NewSelfProposal { note: String },
+    IngestMonitoring,
     RefreshAgents,
 }
 
@@ -123,8 +125,31 @@ fn show_head(state: &mut AppState, ui: &mut egui::Ui, pal: &Palette, actions: &m
             .hint_text("例如：\n## 目标\n...\n## 验收标准\n- ...\n## 约束\n- ..."),
     );
     ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new("外部 Agent 权限")
+                .size(FONT_SECONDARY)
+                .color(pal.dim),
+        );
+        let labels = ["只读", "工作区写入", "完全访问"];
+        let selected = match state.ade_permission.as_str() {
+            "read_only" => 0,
+            "full_access" => 2,
+            _ => 1,
+        };
+        if let Some(index) = widgets::segmented_tabs(ui, pal, &labels, selected) {
+            state.ade_permission = match index {
+                0 => "read_only".into(),
+                2 => "full_access".into(),
+                _ => "workspace_write".into(),
+            };
+        }
+    });
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
         let can_start = !state.ade_busy && !state.ade_requirement.trim().is_empty();
+        let permission = AgentPermissionMode::parse(&state.ade_permission)
+            .unwrap_or(AgentPermissionMode::WorkspaceWrite);
         if ui
             .add_enabled(can_start, egui::Button::new("创建需求并进入澄清/实施"))
             .clicked()
@@ -132,6 +157,7 @@ fn show_head(state: &mut AppState, ui: &mut egui::Ui, pal: &Palette, actions: &m
             actions.push(AdeAction::Start {
                 raw: state.ade_requirement.clone(),
                 auto_answer: false,
+                permission,
             });
         }
         if ui
@@ -142,6 +168,7 @@ fn show_head(state: &mut AppState, ui: &mut egui::Ui, pal: &Palette, actions: &m
             actions.push(AdeAction::Start {
                 raw: state.ade_requirement.clone(),
                 auto_answer: true,
+                permission,
             });
         }
         if ui.button("刷新").clicked() {
@@ -698,6 +725,13 @@ fn show_evolution(
                 actions.push(AdeAction::ProposeFromRun { run_id });
             }
         }
+        if ui
+            .add_enabled(!state.ade_busy, egui::Button::new("扫描监控事故/指标"))
+            .on_hover_text("扫描 .harness/self-monitor/spool 的 WAL，自动生成去重的演进提案")
+            .clicked()
+        {
+            actions.push(AdeAction::IngestMonitoring);
+        }
     });
     ui.add_space(8.0);
     if state.ade_evolution.is_empty() {
@@ -935,11 +969,16 @@ where
 
 fn run_action(state: &mut AppState, action: AdeAction) {
     match action {
-        AdeAction::Start { raw, auto_answer } => {
+        AdeAction::Start {
+            raw,
+            auto_answer,
+            permission,
+        } => {
             let ws = PathBuf::from(&state.active_project);
             let runtimes = state.host.agent_runtimes.clone();
             spawn_bg(state, "正在创建需求并执行头部/编排…", async move {
-                let orchestrator = AdeOrchestrator::new(ws, runtimes);
+                let orchestrator = AdeOrchestrator::new(ws, runtimes)
+                    .with_permission(AgentPermissionPolicy::with_mode(permission));
                 let mut run = orchestrator.start(&raw, None).await.map_err(|e| e.to_string())?;
                 if run.status == RunStatus::NeedsClarification && auto_answer {
                     let answers: Vec<(String, String)> = run
@@ -1099,6 +1138,21 @@ fn run_action(state: &mut AppState, action: AdeAction) {
                 }
                 Err(error) => state.ade_note = format!("创建提案失败：{error}"),
             }
+        }
+        AdeAction::IngestMonitoring => {
+            let ws = PathBuf::from(&state.active_project);
+            spawn_bg(state, "正在扫描监控事故与指标…", async move {
+                let engine = EvolutionEngine::new(ws);
+                let report = engine.ingest_monitoring().map_err(|e| e.to_string())?;
+                Ok(format!(
+                    "监控接入完成：扫描 {} 文件、处理 {}、会话 {}、事故 {}、新增提案 {}",
+                    report.scanned_files,
+                    report.processed_files,
+                    report.sessions.len(),
+                    report.incidents,
+                    report.created_proposals.len()
+                ))
+            });
         }
         AdeAction::RefreshAgents => {
             state.host.agent_runtimes.refresh();

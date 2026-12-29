@@ -71,20 +71,22 @@ scripts\build.bat package
 
 - **头**：需求规划澄清、五维度专业评审、用户经验技能绑定（基线模板
   `harness/extensions/skill-packs/ade-delivery-experience/SKILL.md`）。
-- **中**：统一接入 Codex / Claude Code / Qoder / WorkBuddy / OpenCode（ACP 协议优先、
-  握手失败自动降级受监督 CLI 子进程），按任务 DAG 派发，共享上下文 `context.md`，
-  全过程留痕 `trace.jsonl` 与提示词快照。
+- **中**：统一接入 Codex / Claude Code / Qoder / WorkBuddy / OpenCode（ACP 直连优先，
+  适配器/自定义 ACP 入口可配，握手失败自动降级受监督 CLI 子进程），按任务 DAG 派发，
+  共享上下文 `context.md`，全过程留痕 `trace.jsonl` 与提示词快照；支持会话续跑
+  （ACP `session/load` / CLI `{session}` 续跑参数）与权限策略透传（只读 / 工作区写入 / 完全访问）。
 - **尾**：交付收敛为最小审查单元（文件改动 / 验收核对 / 风险 / 摘要），人工通过或驳回，
   驳回自动生成返工任务重新执行。
 - **自我迭代**：真实运行证据 → 改进提案 → 隔离沙箱验证 → 人工批准 → 应用（自动备份）→
-  可回滚；支持针对 `deepseek-aidops-stable` 自身的递归改进，驳回经验可固化为经验模板自动复用。
+  可回滚；支持针对 `deepseek-aidops-stable` 自身的递归改进，驳回经验可固化为经验模板自动复用；
+  monitoring 事故与质量指标自动接入演进引擎（`monitoring-ingest.json` 增量扫描 + 去重）。
 
 ```bash
 # 探测本机可用的外部 Agent 与配置目录
 aidops-desktop ade agents --json
 
 # 创建需求 → 头部澄清/评审/技能 → 委派外部 Agent → 生成验收单元
-aidops-desktop ade start "## 目标\n...\n## 验收标准\n- ...\n## 约束\n- ..." --auto-answer
+aidops-desktop ade start "## 目标\n...\n## 验收标准\n- ...\n## 约束\n- ..." --auto-answer --permission workspace_write
 
 # 查看并验收最小审查单元
 aidops-desktop ade runs
@@ -93,6 +95,7 @@ aidops-desktop ade review <run_id> <unit_id> approve "ok"
 
 # 自我进化：提案 → 沙箱验证 → 人工批准 → 应用 / 回滚
 aidops-desktop ade evolve list
+aidops-desktop ade evolve ingest-monitoring --json
 ```
 
 桌面端侧栏「ADE 工作台」提供同等入口。外部 Agent 可通过 `.harness/agents.json` 覆盖命令、

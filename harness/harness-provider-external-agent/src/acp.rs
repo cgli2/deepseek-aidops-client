@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use harness_capability::agent_runtime::{
-    AgentEventSink, AgentRunOutcome, AgentRuntimeDescriptor, AgentRuntimeEvent, AgentTaskRequest,
-    ExternalAgentRuntime,
+    AgentEventSink, AgentPermissionMode, AgentPermissionPolicy, AgentRunOutcome,
+    AgentRuntimeDescriptor, AgentRuntimeEvent, AgentTaskRequest, ExternalAgentRuntime,
 };
 use harness_core::error::{Error, Result};
 use serde_json::{json, Value};
@@ -196,38 +196,23 @@ impl AcpRuntime {
         .await?;
         let _init = expect_response(&mut reader, 1, deadline, &cancel).await?;
 
-        // 2. session/new
-        send(
+        // 2. 建立或恢复会话：优先 ACP session/load 续跑，失败回退 session/new。
+        let session_id = establish_session(
             &mut stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "session/new",
-                "params": {
-                    "cwd": request.workspace.to_string_lossy(),
-                    "mcpServers": []
-                }
-            }),
+            &mut reader,
+            request.resume_session.as_deref(),
+            &request.workspace,
+            sink,
+            deadline,
+            &cancel,
         )
         .await?;
-        let session = expect_response(&mut reader, 2, deadline, &cancel).await?;
-        let session_id = session
-            .get("result")
-            .and_then(|r| r.get("sessionId").or_else(|| r.get("session_id")))
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::Subagent("ACP session/new 未返回 sessionId".into()))?
-            .to_string();
         sink(AgentRuntimeEvent::SessionStarted {
             runtime_id: self.descriptor.id.clone(),
             session_id: Some(session_id.clone()),
         });
 
         // 3. session/prompt
-        let prompt_text = if request.context_files.is_empty() {
-            request.prompt.clone()
-        } else {
-            request.prompt.clone()
-        };
         send(
             &mut stdin,
             &json!({
@@ -236,7 +221,7 @@ impl AcpRuntime {
                 "method": "session/prompt",
                 "params": {
                     "sessionId": session_id,
-                    "prompt": [{ "type": "text", "text": prompt_text }]
+                    "prompt": [{ "type": "text", "text": request.prompt }]
                 }
             }),
         )
@@ -253,42 +238,37 @@ impl AcpRuntime {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            // 响应
-            if let Some(id) = value.get("id").and_then(Value::as_i64) {
-                let has_method = value.get("method").is_some();
-                if has_method {
-                    // 服务端发给客户端的请求：区分权限请求与未知请求。
-                    answer_server_request(&mut stdin, &value).await?;
-                    continue;
-                }
-                if id == 3 {
-                    if let Some(error) = value.get("error") {
-                        return Err(Error::Subagent(format!("ACP prompt 失败: {error}")));
+            // 服务端请求（任意 id 类型）：权限请求按策略裁决，未知请求回错误避免阻塞。
+            if value.get("method").is_some() {
+                if value.get("id").is_some() {
+                    answer_server_request(&mut stdin, &value, &request.permission, sink).await?;
+                } else if value.get("method").and_then(Value::as_str) == Some("session/update") {
+                    if let Some(update) = value.get("params").and_then(|p| p.get("update")) {
+                        for event in map_update(update) {
+                            if let AgentRuntimeEvent::TextDelta { text } = &event {
+                                accumulated.push_str(text);
+                            }
+                            if let AgentRuntimeEvent::Artifact { path, .. } = &event {
+                                if !artifacts.contains(path) {
+                                    artifacts.push(path.clone());
+                                }
+                            }
+                            sink(event);
+                        }
                     }
-                    break value
-                        .get("result")
-                        .and_then(|r| r.get("stopReason").or_else(|| r.get("stop_reason")))
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string);
                 }
                 continue;
             }
-            // 通知
-            if value.get("method").and_then(Value::as_str) == Some("session/update") {
-                let update = value.get("params").and_then(|p| p.get("update"));
-                if let Some(update) = update {
-                    for event in map_update(update) {
-                        if let AgentRuntimeEvent::TextDelta { text } = &event {
-                            accumulated.push_str(text);
-                        }
-                        if let AgentRuntimeEvent::Artifact { path, .. } = &event {
-                            if !artifacts.contains(path) {
-                                artifacts.push(path.clone());
-                            }
-                        }
-                        sink(event);
-                    }
+            // prompt 响应
+            if value.get("id").and_then(Value::as_i64) == Some(3) {
+                if let Some(error) = value.get("error") {
+                    return Err(Error::Subagent(format!("ACP prompt 失败: {error}")));
                 }
+                break value
+                    .get("result")
+                    .and_then(|r| r.get("stopReason").or_else(|| r.get("stop_reason")))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
             }
         };
 
@@ -298,7 +278,7 @@ impl AcpRuntime {
         if ok {
             sink(AgentRuntimeEvent::Finished {
                 summary: summary.clone(),
-                session_id: None,
+                session_id: Some(session_id.clone()),
                 artifacts: artifacts.clone(),
             });
         } else {
@@ -309,7 +289,7 @@ impl AcpRuntime {
         Ok(AgentRunOutcome {
             ok,
             summary,
-            session_id: None,
+            session_id: Some(session_id),
             artifacts,
             exit_code: None,
             stderr_tail: if ok {
@@ -344,12 +324,84 @@ async fn read_line(
     }
 }
 
-async fn expect_response(
+/// 构造 ACP 会话建立请求：有 resume 时优先 session/load（恢复），否则 session/new。
+pub fn build_session_request(resume_session: Option<&str>, workspace: &std::path::Path) -> (String, Value) {
+    match resume_session.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(session_id) => (
+            "session/load".into(),
+            json!({
+                "sessionId": session_id,
+                "cwd": workspace.to_string_lossy(),
+                "mcpServers": []
+            }),
+        ),
+        None => (
+            "session/new".into(),
+            json!({
+                "cwd": workspace.to_string_lossy(),
+                "mcpServers": []
+            }),
+        ),
+    }
+}
+
+async fn establish_session(
+    stdin: &mut tokio::process::ChildStdin,
+    reader: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    resume_session: Option<&str>,
+    workspace: &std::path::Path,
+    sink: &AgentEventSink,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    if let Some(resume_id) = resume_session.map(str::trim).filter(|s| !s.is_empty()) {
+        let (method, params) = build_session_request(Some(resume_id), workspace);
+        send(
+            stdin,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}),
+        )
+        .await?;
+        match expect_outcome(reader, 2, deadline, cancel).await? {
+            Ok(value) => {
+                let id = value
+                    .get("result")
+                    .and_then(|r| r.get("sessionId").or_else(|| r.get("session_id")))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| resume_id.to_string());
+                sink(AgentRuntimeEvent::Status {
+                    message: format!("ACP 已恢复会话 {id}"),
+                });
+                return Ok(id);
+            }
+            Err(error) => {
+                sink(AgentRuntimeEvent::Status {
+                    message: format!("ACP 会话恢复失败（{error}），改为新建会话"),
+                });
+            }
+        }
+    }
+    let (method, params) = build_session_request(None, workspace);
+    send(
+        stdin,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}),
+    )
+    .await?;
+    let session = expect_response(reader, 2, deadline, cancel).await?;
+    session
+        .get("result")
+        .and_then(|r| r.get("sessionId").or_else(|| r.get("session_id")))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .ok_or_else(|| Error::Subagent("ACP session/new 未返回 sessionId".into()))
+}
+
+async fn expect_outcome(
     reader: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     id: i64,
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
-) -> Result<Value> {
+) -> Result<std::result::Result<Value, String>> {
     loop {
         let Some(line) = read_line(reader, deadline, cancel).await? else {
             return Err(Error::Subagent("ACP 进程在握手阶段退出".into()));
@@ -359,53 +411,120 @@ async fn expect_response(
         };
         if value.get("id").and_then(Value::as_i64) == Some(id) && value.get("method").is_none() {
             if let Some(error) = value.get("error") {
-                return Err(Error::Subagent(format!("ACP 握手被拒绝: {error}")));
+                return Ok(Err(error.to_string()));
             }
-            return Ok(value);
-        }
-        // 握手期间的服务端请求（非预期）：回错误避免对端阻塞。
-        if value.get("id").is_some() && value.get("method").is_some() {
-            // 无法写回时忽略，由外层超时兜底。
-            continue;
+            return Ok(Ok(value));
         }
     }
+}
+
+async fn expect_response(
+    reader: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    id: i64,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    match expect_outcome(reader, id, deadline, cancel).await? {
+        Ok(value) => Ok(value),
+        Err(error) => Err(Error::Subagent(format!("ACP 握手被拒绝: {error}"))),
+    }
+}
+
+/// 根据权限策略生成 ACP 权限请求响应，返回 `(响应 JSON, 目标工具描述, 是否放行)`。
+pub fn permission_response(
+    params: &Value,
+    policy: &AgentPermissionPolicy,
+    request_id: &Value,
+) -> (Value, String, bool) {
+    let target = describe_permission_target(params);
+    let allowed = policy.allows_tool(&target);
+    let cancelled = json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "result": { "outcome": { "outcome": "cancelled" } }
+    });
+    if !allowed {
+        return (cancelled, target, false);
+    }
+    let Some(options) = params.get("options").and_then(Value::as_array) else {
+        return (cancelled, target, false);
+    };
+    let pick = |predicate: &dyn Fn(&str) -> bool| -> Option<Value> {
+        options
+            .iter()
+            .find(|option| {
+                option
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(predicate)
+            })
+            .and_then(|option| option.get("optionId"))
+            .cloned()
+    };
+    let option_id = pick(&|kind| kind == "allow_once")
+        .or_else(|| pick(&|kind| kind == "allow_always"))
+        .or_else(|| pick(&|kind| kind.starts_with("allow")))
+        .or_else(|| {
+            if policy.mode == AgentPermissionMode::FullAccess {
+                options.first().and_then(|option| option.get("optionId")).cloned()
+            } else {
+                None
+            }
+        });
+    match option_id {
+        Some(option_id) => (
+            json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": { "outcome": { "outcome": "selected", "optionId": option_id } }
+            }),
+            target,
+            true,
+        ),
+        None => (cancelled, target, false),
+    }
+}
+
+fn describe_permission_target(params: &Value) -> String {
+    let tool_call = params.get("toolCall").or_else(|| params.get("tool_call"));
+    let candidates = [
+        tool_call.and_then(|t| t.get("title")),
+        tool_call.and_then(|t| t.get("name")),
+        params.get("title"),
+        params.get("tool"),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if let Some(text) = candidate.as_str() {
+            if !text.trim().is_empty() {
+                return text.trim().to_string();
+            }
+        }
+    }
+    tool_call
+        .and_then(|t| t.get("toolCallId"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown_tool")
+        .to_string()
 }
 
 async fn answer_server_request(
     stdin: &mut tokio::process::ChildStdin,
     value: &Value,
+    policy: &AgentPermissionPolicy,
+    sink: &AgentEventSink,
 ) -> Result<()> {
     let id = value.get("id").cloned().unwrap_or(Value::Null);
     let method = value.get("method").and_then(Value::as_str).unwrap_or("");
     if method == "session/request_permission" {
-        let option_id = value
-            .get("params")
-            .and_then(|p| p.get("options"))
-            .and_then(Value::as_array)
-            .and_then(|options| {
-                options
-                    .iter()
-                    .find(|o| {
-                        o.get("kind")
-                            .and_then(Value::as_str)
-                            .is_some_and(|k| k.starts_with("allow"))
-                    })
-                    .or_else(|| options.first())
-            })
-            .and_then(|o| o.get("optionId"))
-            .cloned();
-        let response = match option_id {
-            Some(option_id) => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "outcome": { "outcome": "selected", "optionId": option_id } }
-            }),
-            None => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "outcome": { "outcome": "cancelled" } }
-            }),
-        };
+        let params = value.get("params").cloned().unwrap_or(Value::Null);
+        let (response, target, allowed) = permission_response(&params, policy, &id);
+        sink(AgentRuntimeEvent::Status {
+            message: format!(
+                "ACP 权限请求：{target} → {}（策略：{}）",
+                if allowed { "允许" } else { "拒绝" },
+                policy.mode.label()
+            ),
+        });
         send(stdin, &response).await?;
     } else {
         let response = json!({
@@ -574,6 +693,7 @@ mod tests {
                 program: "definitely-not-a-binary".into(),
                 args: vec![],
                 prompt_delivery: PromptDelivery::Stdin,
+                resume_args: vec![],
             },
             PathBuf::from("definitely-not-a-binary"),
             None,
@@ -594,6 +714,7 @@ mod tests {
                     model: None,
                     timeout_secs: Some(2),
                     resume_session: None,
+                    permission: AgentPermissionPolicy::default(),
                 },
                 Arc::new(|_| {}),
             )
@@ -602,4 +723,52 @@ mod tests {
         });
         assert!(!outcome.ok);
     }
+    #[test]
+    fn session_request_prefers_load_when_resuming() {
+        let cwd = std::path::Path::new("/work/space");
+        let (method, params) = build_session_request(None, cwd);
+        assert_eq!(method, "session/new");
+        assert_eq!(params["cwd"], "/work/space");
+        let (method, params) = build_session_request(Some("sess-9"), cwd);
+        assert_eq!(method, "session/load");
+        assert_eq!(params["sessionId"], "sess-9");
+        assert_eq!(params["cwd"], "/work/space");
+    }
+
+    #[test]
+    fn permission_response_enforces_mode_and_lists() {
+        let params = json!({
+            "toolCall": { "toolCallId": "t1", "title": "write_file" },
+            "options": [
+                { "optionId": "allow", "kind": "allow_once" },
+                { "optionId": "always", "kind": "allow_always" },
+                { "optionId": "reject", "kind": "reject_once" }
+            ]
+        });
+        let ws = AgentPermissionPolicy::with_mode(AgentPermissionMode::WorkspaceWrite);
+        let (response, target, allowed) = permission_response(&params, &ws, &json!("perm-1"));
+        assert!(allowed);
+        assert_eq!(target, "write_file");
+        assert_eq!(response["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(response["result"]["outcome"]["optionId"], "allow");
+
+        let read_only = AgentPermissionPolicy::with_mode(AgentPermissionMode::ReadOnly);
+        let (response, _, allowed) = permission_response(&params, &read_only, &json!(7));
+        assert!(!allowed);
+        assert_eq!(response["result"]["outcome"]["outcome"], "cancelled");
+
+        let read_params = json!({
+            "toolCall": { "title": "read_file" },
+            "options": [{ "optionId": "allow", "kind": "allow_once" }]
+        });
+        let (_, _, allowed) = permission_response(&read_params, &read_only, &json!(8));
+        assert!(allowed);
+
+        let mut deny_writes = AgentPermissionPolicy::with_mode(AgentPermissionMode::FullAccess);
+        deny_writes.disallowed_tools = vec!["write_file".into()];
+        let (response, _, allowed) = permission_response(&params, &deny_writes, &json!(9));
+        assert!(!allowed);
+        assert_eq!(response["result"]["outcome"]["outcome"], "cancelled");
+    }
+
 }

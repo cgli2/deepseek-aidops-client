@@ -45,10 +45,10 @@ impl ExternalAgentProvider {
             .cloned()
             .collect();
         for custom in &custom_overrides {
-            let Some(command) = custom.command.clone() else {
+            if custom.command.is_none() && custom.acp_command.is_none() {
                 continue;
-            };
-            presets.push(custom_preset(custom, command));
+            }
+            presets.push(custom_preset(custom));
         }
         let resolved: Vec<ResolvedAgent> = presets
             .into_iter()
@@ -97,11 +97,22 @@ impl AgentRuntimeSet for ExternalAgentProvider {
     }
 }
 
-fn custom_preset(custom: &AgentOverride, command: String) -> AgentPreset {
+fn custom_preset(custom: &AgentOverride) -> AgentPreset {
     let roles = custom
         .roles
         .clone()
         .unwrap_or_else(|| vec![AgentRole::Coding, AgentRole::Testing, AgentRole::Integration]);
+    let acp = custom.acp_command.clone().map(|program| presets::CommandSpec {
+        program,
+        args: custom.acp_args.clone().unwrap_or_default(),
+        prompt_delivery: presets::PromptDelivery::Stdin,
+        resume_args: custom.acp_resume_args.clone().unwrap_or_default(),
+    });
+    let preferred_protocol = custom.protocol.unwrap_or(if acp.is_some() {
+        AgentProtocol::Acp
+    } else {
+        AgentProtocol::Cli
+    });
     AgentPreset {
         id: custom.id.clone(),
         display_name: custom
@@ -110,12 +121,13 @@ fn custom_preset(custom: &AgentOverride, command: String) -> AgentPreset {
             .unwrap_or_else(|| custom.id.clone()),
         kind: custom.kind.clone().unwrap_or(AgentRuntimeKind::Custom),
         roles,
-        preferred_protocol: custom.protocol.unwrap_or(AgentProtocol::Cli),
-        acp: None,
+        preferred_protocol,
+        acp,
         cli: presets::CommandSpec {
-            program: command,
+            program: custom.command.clone().unwrap_or_default(),
             args: custom.args.clone().unwrap_or_default(),
             prompt_delivery: custom.prompt_delivery.unwrap_or(presets::PromptDelivery::Stdin),
+            resume_args: custom.resume_args.clone().unwrap_or_default(),
         },
         config_dir: custom.config_dir.clone(),
         env_override: format!(
@@ -126,6 +138,7 @@ fn custom_preset(custom: &AgentOverride, command: String) -> AgentPreset {
                 .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
                 .collect::<String>()
         ),
+        acp_adapter_programs: vec![],
         detail: "来自 .harness/agents.json 的自定义外部 Agent".into(),
     }
 }
@@ -222,6 +235,35 @@ mod tests {
             .expect("custom agent registered");
         assert_eq!(descriptor.kind, AgentRuntimeKind::Custom);
         assert_eq!(descriptor.roles, vec![AgentRole::Coding]);
+    }
+
+    #[test]
+    fn custom_acp_agent_registers_with_acp_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = dir.path().join(".harness");
+        std::fs::create_dir_all(&harness).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        std::fs::write(
+            harness.join("agents.json"),
+            serde_json::json!([{
+                "id": "my-acp",
+                "display_name": "My ACP",
+                "acp_command": exe.to_string_lossy(),
+                "acp_args": ["--acp"],
+                "roles": ["coding"]
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let provider = ExternalAgentProvider::discover(dir.path());
+        let descriptor = provider
+            .descriptors()
+            .into_iter()
+            .find(|d| d.id == "my-acp")
+            .expect("custom acp agent registered");
+        assert_eq!(descriptor.protocol, AgentProtocol::Acp);
+        assert!(descriptor.available);
+        assert!(provider.runtime("my-acp").is_some());
     }
 
     #[test]

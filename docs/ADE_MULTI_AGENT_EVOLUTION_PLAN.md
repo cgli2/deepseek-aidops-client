@@ -60,15 +60,25 @@ Consumer（ADE 编排器 / UI / CLI）只依赖上述 trait，换 Provider 零�
 
 | Agent | 预设协议 | CLI 调用 | 原生配置目录（只读复用） |
 | --- | --- | --- | --- |
-| Codex | CLI | `codex exec --json --skip-git-repo-check -`（stdin） | `~/.codex` |
-| Claude Code | CLI | `claude -p --output-format stream-json --verbose --permission-mode acceptEdits` | `~/.claude` |
-| Qoder | CLI | `qoder -p --output-format stream-json --verbose --permission-mode accept_edits` | `~/.qoder` |
-| WorkBuddy | CLI | `workbuddy -p --output-format stream-json ...`（可覆盖） | `~/.workbuddy` |
-| OpenCode | **ACP 优先** | `opencode acp` → 握手失败降级 `opencode run --format json` | `~/.config/opencode` |
+| Codex | CLI（有 `codex-acp` 时优先 ACP） | `codex exec --json --skip-git-repo-check -s {permission} -`（stdin） | `~/.codex` |
+| Claude Code | CLI（有 `claude-code-acp` 时优先 ACP） | `claude -p --output-format stream-json --verbose --permission-mode {permission}`，`--resume {session}` 续跑 | `~/.claude` |
+| Qoder | CLI（有 `qoder-acp` 时优先 ACP） | `qoder -p --output-format stream-json --verbose --permission-mode {permission}`，`--resume {session}` 续跑 | `~/.qoder` |
+| WorkBuddy | CLI（可用 agents.json 配 ACP） | `workbuddy -p --output-format stream-json ... --permission-mode {permission}` | `~/.workbuddy` |
+| OpenCode | **ACP 优先** | `opencode acp`（session/load 续跑）→ 握手失败降级 `opencode run --format json -s {session}` | `~/.config/opencode` |
 
 - 覆盖配置：`~/.harness/agents.json`、`<workspace>/.harness/agents.json`、`HARNESS_AGENTS_CONFIG`；
   支持 `enabled / command / args / prompt_delivery / roles / config_dir / display_name`，也可注册自定义 Agent。
-- 环境变量覆盖命令：`HARNESS_AGENT_{CODEX|CLAUDE|QODER|WORKBUDDY|OPENCODE}_CMD`。
+- 环境变量覆盖命令：`HARNESS_AGENT_{CODEX|CLAUDE|QODER|WORKBUDDY|OPENCODE}_CMD`（CLI）与
+  `HARNESS_AGENT_*_ACP_CMD`（ACP 直连）。
+- ACP 直连：内置 `opencode acp`；本机存在 `codex-acp` / `claude-code-acp` / `qoder-acp` 适配器时自动优先；
+  任意 Agent 可通过 `.harness/agents.json` 的 `acp_command` / `acp_args` / `acp_resume_args` 接入 ACP 服务。
+  握手失败或未安装 ACP 时自动降级 CLI。
+- 会话续跑：ACP 走 `session/load`（失败回退 `session/new`）；CLI 追加 `resume_args`（占位符 `{session}`）。
+  同任务重试与返工（同 Agent 且记录到 session_id）自动续跑。
+- 权限策略透传：`AgentPermissionPolicy { mode: read_only|workspace_write|full_access,
+  auto_approve_tools, allowed_tools, disallowed_tools }`；CLI 替换 `{permission}` 占位符
+  （各产品映射不同参数值），ACP 对 `session/request_permission` 按策略裁决（只读仅放行
+  读取/检索类工具，黑名单优先，未授权一律 cancelled）；未配置白名单时 fail closed。
 - 输出解析：兼容 Claude/Qoder `stream-json`、Codex `exec --json`、OpenCode JSON 事件；未知行退化为文本增量。
 - 监督：整体超时（默认 1800s，可用 `HARNESS_ADE_TASK_TIMEOUT_SECS` 配置）、取消、stderr 尾部归因、失败重试（默认 2 次，`HARNESS_ADE_MAX_ATTEMPTS`）。
 
@@ -137,29 +147,41 @@ Consumer（ADE 编排器 / UI / CLI）只依赖上述 trait，换 Provider 零�
 - `EvolutionEngine::propose_self_iteration(...)`：显式 `self_target=true`，用于 aidops-stable 自身代码/配置/技能改进。
 - 验证命令配置：`HARNESS_EVOLUTION_VERIFY_CMD`（多条用 `;;` 分隔），如
   `cargo test -p harness-runtime --lib ade::`。
+- **监控自动接入**：`MonitorTurn` 回合结束后自动调用 `EvolutionEngine::ingest_monitoring()`，
+  也可用 CLI `ade evolve ingest-monitoring` 或 UI「扫描监控事故/指标」手动触发。
+  扫描 `.harness/self-monitor/spool/**/events-*.jsonl`（按文件长度增量 + `source_ref` 去重）：
+  - `GuardTerminated` 事故 → 经验模板补丁（目标 Skill，低风险）；
+  - `DeliveryJudged` 验收证据缺口 → 交付证据补丁（目标 Skill，低风险）；
+  - `TapOverflow` 采集溢出 → 配置提案（目标 Config，中风险）；
+  - S0/S1 高危信号 → 复盘提案（目标 Prompt，高风险）。
+  提案均停在 `Proposed`，仍需沙箱验证与人工批准。
 
 ## 8. 使用入口
 
 - CLI（无 GUI，自动 Headless）：
   ```
   aidops-desktop ade agents [--json]
-  aidops-desktop ade start "## 目标\n...\n## 验收标准\n- ...\n## 约束\n- ..." [--auto-answer] [--json]
+  aidops-desktop ade start "## 目标\n...\n## 验收标准\n- ...\n## 约束\n- ..." [--auto-answer] [--json] [--permission read_only|workspace_write|full_access]
   aidops-desktop ade answer <run_id> --defaults | <qid=answer...>
   aidops-desktop ade runs [--json]
   aidops-desktop ade show <run_id>
   aidops-desktop ade review <run_id> <unit_id> <approve|reject> [备注...]
   aidops-desktop ade rework <run_id> [说明...]
-  aidops-desktop ade evolve list | from-run <run_id> | propose ... | validate <id> [--cmd ...] | approve <id> | apply <id> | rollback <id>
+  aidops-desktop ade evolve list | from-run <run_id> | propose ... | validate <id> [--cmd ...] | approve <id> | apply <id> | rollback <id> | ingest-monitoring [--json]
   ```
 - GUI：侧栏「ADE 工作台」四个页签：任务台（头）/ 执行与验收（中/尾）/ Agent 舰队 / 自我进化。
 
-## 9. 后续阶段（待迭代）
+## 9. P2 已完成项
 
-- **P2 上下文共享增强**：跨运行共享事实库与 MCP 资源；对超长上下文做摘要/引用而非全量重放。
-- **P2 审查单元增强**：按 diff hunk 生成更小粒度单元；前端可视化 diff；一键跳转执行痕迹。
-- **P2 外部 Agent 深化**：Claude Code / Qoder 的 ACP 适配器直连（若其发布 ACP 模式）；
-  会话恢复（resume_session）与权限策略透传。
+- 监控事故与质量指标自动接入 `EvolutionEngine`（增量扫描 + `source_ref` 去重 + 可沙箱验证的经验补丁）。
+- 外部 Agent ACP 直连（适配器探测 / agents.json ACP 配置 / ACP 优先与 CLI 降级）。
+- 会话续跑（ACP `session/load`、CLI `resume_args`，编排器重试/返工自动续跑同 Agent 会话）。
+- 权限策略透传（只读/工作区写入/完全访问 + 自动审批开关 + 工具白/黑名单；CLI 参数与 ACP 权限裁决）。
+
+## 10. 后续阶段（待迭代）
+
+- **P3 上下文共享增强**：跨运行共享事实库与 MCP 资源；对超长上下文做摘要/引用而非全量重放。
+- **P3 审查单元增强**：按 diff hunk 生成更小粒度单元；前端可视化 diff；一键跳转执行痕迹。
 - **P3 并行写入隔离**：对独立写任务使用 git worktree 隔离执行 + 合并门禁（复用 LHA 契约锁）。
-- **P3 监控闭环接入**：把 `monitoring` 事故/指标自动送入 `EvolutionEngine::propose_from_run`，
-  形成「监控 → 提案 → 沙箱 → 批准 → 落地 → 监控复验」的自维持循环。
 - **P3 评测语料**：沉淀回归语料与黄金集，作为沙箱验证与晋级门禁的一部分。
+- **P3 监控复验闭环**：提案应用后自动追踪后续监控指标是否改善，形成「监控 → 提案 → 沙箱 → 批准 → 落地 → 复验」。

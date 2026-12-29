@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use harness_capability::agent_runtime::AgentRuntimeDescriptor;
+use harness_capability::agent_runtime::{AgentProtocol, AgentRuntimeDescriptor};
 
 use crate::presets::{
     AgentOverride, AgentPreset, CommandSpec, PromptDelivery, config_dir_path,
@@ -87,6 +87,7 @@ pub fn parse_command_override(value: &str) -> Option<CommandSpec> {
         program,
         args: parts,
         prompt_delivery: PromptDelivery::Stdin,
+        resume_args: Vec::new(),
     })
 }
 
@@ -160,6 +161,7 @@ pub struct ResolvedAgent {
 pub fn resolve_agent(preset: AgentPreset, overrides: &[AgentOverride], _home: Option<&Path>) -> ResolvedAgent {
     let mut merged = preset;
     let mut enabled = true;
+    let mut force_cli = false;
     for item in overrides {
         if item.id != merged.id {
             continue;
@@ -176,10 +178,18 @@ pub fn resolve_agent(preset: AgentPreset, overrides: &[AgentOverride], _home: Op
         if let Some(kind) = &item.kind {
             merged.kind = kind.clone();
         }
+        if let Some(protocol) = item.protocol {
+            merged.preferred_protocol = protocol;
+            if protocol == AgentProtocol::Cli {
+                force_cli = true;
+            }
+        }
         if let Some(command) = &item.command {
             merged.cli.program = command.clone();
-            if let Some(acp) = merged.acp.as_mut() {
-                acp.program = command.clone();
+            if item.acp_command.is_none() {
+                if let Some(acp) = merged.acp.as_mut() {
+                    acp.program = command.clone();
+                }
             }
         }
         if let Some(args) = &item.args {
@@ -188,17 +198,86 @@ pub fn resolve_agent(preset: AgentPreset, overrides: &[AgentOverride], _home: Op
         if let Some(delivery) = item.prompt_delivery {
             merged.cli.prompt_delivery = delivery;
         }
+        if let Some(resume_args) = &item.resume_args {
+            merged.cli.resume_args = resume_args.clone();
+        }
         if let Some(dir) = &item.config_dir {
             merged.config_dir = Some(dir.clone());
         }
+        if let Some(acp_command) = &item.acp_command {
+            merged.acp = Some(CommandSpec {
+                program: acp_command.clone(),
+                args: item.acp_args.clone().unwrap_or_default(),
+                prompt_delivery: PromptDelivery::Stdin,
+                resume_args: item.acp_resume_args.clone().unwrap_or_default(),
+            });
+            if !force_cli {
+                merged.preferred_protocol = AgentProtocol::Acp;
+            }
+        } else if let Some(acp) = merged.acp.as_mut() {
+            if let Some(args) = &item.acp_args {
+                acp.args = args.clone();
+            }
+            if let Some(resume_args) = &item.acp_resume_args {
+                acp.resume_args = resume_args.clone();
+            }
+        }
     }
-    let env_override = std::env::var(&merged.env_override).ok();
+
+    // 环境变量覆盖：CLI（HARNESS_AGENT_<ID>_CMD）与 ACP（HARNESS_AGENT_<ID>_ACP_CMD）。
     let mut cli = merged.cli.clone();
-    if let Some(value) = env_override.as_deref().and_then(parse_command_override) {
+    if let Some(value) = std::env::var(&merged.env_override)
+        .ok()
+        .as_deref()
+        .and_then(parse_command_override)
+    {
+        let keep_resume = cli.resume_args.clone();
         cli = value;
+        if cli.resume_args.is_empty() {
+            cli.resume_args = keep_resume;
+        }
     }
+    let acp_env_key = if let Some(stem) = merged.env_override.strip_suffix("_CMD") {
+        format!("{stem}_ACP_CMD")
+    } else {
+        format!("{}_ACP_CMD", merged.env_override)
+    };
+    if let Some(spec) = std::env::var(&acp_env_key)
+        .ok()
+        .as_deref()
+        .and_then(parse_command_override)
+    {
+        merged.acp = Some(spec);
+        if !force_cli {
+            merged.preferred_protocol = AgentProtocol::Acp;
+        }
+    }
+
+    // 本机存在外部 ACP 适配器（如 codex-acp / claude-code-acp）时优先 ACP 直连。
+    if merged.acp.is_none() && !force_cli {
+        for adapter in &merged.acp_adapter_programs {
+            if resolve_program(adapter).is_some() {
+                merged.acp = Some(CommandSpec {
+                    program: adapter.clone(),
+                    args: vec![],
+                    prompt_delivery: PromptDelivery::Stdin,
+                    resume_args: vec![],
+                });
+                merged.preferred_protocol = AgentProtocol::Acp;
+                break;
+            }
+        }
+    }
+    if force_cli {
+        merged.acp = None;
+        merged.preferred_protocol = AgentProtocol::Cli;
+    }
+
     let cli_program = resolve_program(&cli.program);
-    let acp = merged.acp.clone().filter(|spec| resolve_program(&spec.program).is_some());
+    let acp = merged
+        .acp
+        .clone()
+        .filter(|spec| resolve_program(&spec.program).is_some());
     let acp_program = acp.as_ref().and_then(|spec| resolve_program(&spec.program));
     ResolvedAgent {
         preset: merged,
@@ -271,6 +350,46 @@ mod tests {
     fn resolve_program_finds_existing_absolute_path() {
         let exe = std::env::current_exe().unwrap();
         assert!(resolve_program(&exe.to_string_lossy()).is_some());
+    }
+
+    #[test]
+    fn override_acp_command_enables_acp_protocol() {
+        let preset = crate::presets::builtin_presets()
+            .into_iter()
+            .find(|p| p.id == "workbuddy")
+            .unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let overrides = vec![AgentOverride {
+            id: "workbuddy".into(),
+            acp_command: Some(exe.to_string_lossy().to_string()),
+            acp_args: Some(vec!["--acp".into()]),
+            ..Default::default()
+        }];
+        let resolved = resolve_agent(preset, &overrides, None);
+        assert!(resolved.acp_program.is_some());
+        let descriptor = describe(&resolved, None);
+        assert_eq!(descriptor.protocol, harness_capability::agent_runtime::AgentProtocol::Acp);
+        assert!(descriptor.available);
+    }
+
+    #[test]
+    fn protocol_cli_override_disables_acp() {
+        let preset = crate::presets::builtin_presets()
+            .into_iter()
+            .find(|p| p.id == "opencode")
+            .unwrap();
+        let overrides = vec![AgentOverride {
+            id: "opencode".into(),
+            protocol: Some(harness_capability::agent_runtime::AgentProtocol::Cli),
+            command: Some(std::env::current_exe().unwrap().to_string_lossy().to_string()),
+            ..Default::default()
+        }];
+        let resolved = resolve_agent(preset, &overrides, None);
+        assert!(resolved.acp.is_none());
+        assert_eq!(
+            describe(&resolved, None).protocol,
+            harness_capability::agent_runtime::AgentProtocol::Cli
+        );
     }
 
     #[test]

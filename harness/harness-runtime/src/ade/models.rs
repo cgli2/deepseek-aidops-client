@@ -7,7 +7,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use harness_capability::agent_runtime::{AgentRole, AgentRuntimeEvent};
+use harness_capability::agent_runtime::{AgentPermissionPolicy, AgentRole, AgentRuntimeEvent};
 use serde::{Deserialize, Serialize};
 
 pub fn now_ms() -> u64 {
@@ -220,6 +220,15 @@ pub struct WorkTask {
     pub started_ms: Option<u64>,
     #[serde(default)]
     pub finished_ms: Option<u64>,
+    /// 透传给外部 Agent 的权限策略（CLI 权限开关 / ACP 权限请求裁决）。
+    #[serde(default)]
+    pub permission: AgentPermissionPolicy,
+    /// 该任务执行产生的原生会话 ID，供返工/重试续跑。
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// 续跑来源任务：同 Agent 且会话可用时自动传入 resume_session。
+    #[serde(default)]
+    pub resume_from: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -27,15 +27,18 @@ if os.name != "nt":
     DEFAULT_EXE = ROOT / "harness" / "target" / "debug" / "aidops-desktop"
 
 FAKE_AGENT = r'''
-import json, sys, pathlib, uuid
+import json, os, sys, pathlib, uuid
 try:
     sys.stdin.reconfigure(encoding="utf-8")
 except Exception:
     pass
 prompt = sys.stdin.read()
+log_path = os.environ.get("FAKE_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"event": "cli_call", "argv": sys.argv[1:]}, ensure_ascii=False) + "\n")
 out = pathlib.Path("src")
 out.mkdir(parents=True, exist_ok=True)
-# 每次执行写入唯一标记，保证工作区内容确实发生变化（便于变更归因）。
 (out / "feature.py").write_text(f"FEATURE_ENABLED = True\n# revision {uuid.uuid4().hex}\n", encoding="utf-8")
 print(json.dumps({"type": "system", "subtype": "init", "session_id": "fake-sess"}))
 print(json.dumps({"type": "assistant", "session_id": "fake-sess", "message": {"content": [
@@ -44,6 +47,70 @@ print(json.dumps({"type": "assistant", "session_id": "fake-sess", "message": {"c
 ]}}))
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
                   "result": "已实现 src/feature.py；验证命令通过；验收标准已核对", "session_id": "fake-sess"}))
+'''
+
+FAKE_ACP_AGENT = r'''
+import json, os, sys, pathlib
+log_path = os.environ.get("FAKE_LOG")
+
+def log(entry):
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+pending = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        msg = json.loads(raw)
+    except Exception:
+        continue
+    if "method" not in msg and pending and msg.get("id") == pending.get("perm_id"):
+        outcome = (msg.get("result") or {}).get("outcome") or {}
+        allowed = outcome.get("outcome") == "selected"
+        log({"event": "acp_permission_response", "outcome": outcome, "allowed": allowed})
+        if allowed:
+            out = pathlib.Path("src")
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "acp_feature.py").write_text("ACP_FEATURE = True\n", encoding="utf-8")
+        send({"jsonrpc": "2.0", "id": pending["prompt_id"], "result": {"stopReason": "end_turn"}})
+        pending = None
+        continue
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        log({"event": "acp_session_new"})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-sess-1"}})
+    elif method == "session/load":
+        sid = (msg.get("params") or {}).get("sessionId", "acp-sess-1")
+        log({"event": "acp_session_load", "sid": sid})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
+    elif method == "session/prompt":
+        params = msg.get("params") or {}
+        sid = params.get("sessionId", "")
+        log({"event": "acp_prompt", "sid": sid})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ACP 已实现并验证"}}
+        }})
+        perm_id = "perm-" + str(mid)
+        pending = {"perm_id": perm_id, "prompt_id": mid, "sid": sid}
+        send({"jsonrpc": "2.0", "id": perm_id, "method": "session/request_permission", "params": {
+            "sessionId": sid,
+            "toolCall": {"toolCallId": "tc-1", "title": "write_file"},
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+            ]
+        }})
 '''
 
 VERIFY_SCRIPT = r'''
@@ -243,6 +310,145 @@ def main():
         # 7. 运行列表
         runs = run_json(exe, ws, ["ade", "runs", "--json"])
         assert len(runs) >= 3, len(runs)
+
+        # 8. monitoring 事故与指标自动接入 EvolutionEngine
+        spool = ws / ".harness" / "self-monitor" / "spool" / "turn-e2e"
+        spool.mkdir(parents=True, exist_ok=True)
+        mon_events = [
+            {"event_id": "m1", "schema_version": 1, "seq": 1, "ts_ms": 1000, "session_id": "sess-e2e",
+             "class": "Anomaly", "kind": {"RepeatedConclusion": {"fingerprint": "same", "repeat_count": 3}}, "severity": "S2"},
+            {"event_id": "m2", "schema_version": 1, "seq": 2, "ts_ms": 1001, "session_id": "sess-e2e",
+             "class": "Mitigation", "kind": {"GuardTerminated": {"reason": "no progress loop"}}, "severity": "S1"},
+            {"event_id": "m3", "schema_version": 1, "seq": 3, "ts_ms": 1002, "session_id": "sess-e2e",
+             "class": "ControlFlow", "kind": {"DeliveryJudged": {"outcome": "PartialDelivery", "criteria": 3, "evidenced": 1}}},
+            {"event_id": "m4", "schema_version": 1, "seq": 4, "ts_ms": 1003, "session_id": "sess-e2e",
+             "class": "Health", "kind": {"TapOverflow": {"dropped_total": 5}}, "severity": "S0"},
+        ]
+        (spool / "events-000001.jsonl").write_text(
+            "\n".join(json.dumps(e, ensure_ascii=False) for e in mon_events) + "\n", encoding="utf-8"
+        )
+        ingest = run_json(exe, ws, ["ade", "evolve", "ingest-monitoring", "--json"])
+        assert ingest["incidents"] == 1, ingest
+        assert ingest["processed_files"] == 1, ingest
+        assert len(ingest["sessions"]) == 1 and ingest["sessions"][0]["tap_dropped"] == 5, ingest
+        assert len(ingest["created_proposals"]) == 4, ingest
+        ingest2 = run_json(exe, ws, ["ade", "evolve", "ingest-monitoring", "--json"])
+        assert ingest2["processed_files"] == 0 and not ingest2["created_proposals"], ingest2
+        proposals = run_json(exe, ws, ["ade", "evolve", "list", "--json"])
+        refs = [p.get("source_ref") for p in proposals]
+        assert any(r and "monitoring:incident:sess-e2e#2" in r for r in refs), refs
+        print("[e2e] monitoring -> evolution ingest ok")
+
+        # 9. CLI 权限策略透传 + 会话续跑（--resume）
+        log_path = ws.parent / (ws.name + "-fake-log.jsonl")
+        if log_path.exists():
+            log_path.unlink()
+        env_log = str(log_path)
+        agents_cfg = ws / ".harness" / "agents.json"
+        cli_agent = {
+            "id": "fake-cli",
+            "display_name": "Fake CLI",
+            "kind": "custom",
+            "command": "python",
+            "args": ["-I", str(script), "--permission-mode", "{permission}"],
+            "resume_args": ["--resume", "{session}"],
+            "prompt_delivery": "stdin",
+            "roles": ["planning", "coding", "testing", "review", "integration"],
+        }
+        builtin_disabled = [
+            {"id": name, "enabled": False}
+            for name in ["codex", "claude-code", "qoder", "workbuddy", "opencode"]
+        ]
+        agents_cfg.write_text(json.dumps([*builtin_disabled, cli_agent], ensure_ascii=False), encoding="utf-8")
+        old_env = os.environ.get("FAKE_LOG")
+        os.environ["FAKE_LOG"] = env_log
+        try:
+            cli_run = run_json(exe, ws, ["ade", "start", requirement, "--auto-answer", "--permission", "read_only", "--json"])
+            assert cli_run["status"] == "waiting_review", cli_run["status"]
+            assert all(t["session_id"] == "fake-sess" for t in cli_run["work_order"]["tasks"])
+            calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            assert len(calls) == 3, calls
+            assert all("--permission-mode" in c["argv"] for c in calls)
+            assert all(c["argv"][c["argv"].index("--permission-mode") + 1] == "default" for c in calls), calls
+
+            unit_id = cli_run["delivery"]["units"][0]["id"]
+            run(exe, ws, ["ade", "review", cli_run["run_id"], unit_id, "reject", "范围需要缩小"])
+            run(exe, ws, ["ade", "rework", cli_run["run_id"], "请缩小范围"])
+            calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            assert len(calls) == 4, calls
+            assert "--resume" in calls[-1]["argv"], calls[-1]
+            assert calls[-1]["argv"][calls[-1]["argv"].index("--resume") + 1] == "fake-sess", calls[-1]
+            print("[e2e] cli permission + resume ok")
+        finally:
+            if old_env is None:
+                os.environ.pop("FAKE_LOG", None)
+            else:
+                os.environ["FAKE_LOG"] = old_env
+
+        # 10. ACP 直连：session/new → prompt → 权限请求放行；返工走 session/load 恢复
+        acp_script = ws / "fake_acp_agent.py"
+        acp_script.write_text(FAKE_ACP_AGENT, encoding="utf-8")
+        acp_agent = {
+            "id": "fake-acp",
+            "display_name": "Fake ACP",
+            "kind": "custom",
+            "command": "python",
+            "args": ["-I", str(acp_script)],
+            "acp_command": "python",
+            "acp_args": ["-I", str(acp_script)],
+            "prompt_delivery": "stdin",
+            "roles": ["planning", "coding", "testing", "review", "integration"],
+        }
+        agents_cfg.write_text(json.dumps([*builtin_disabled, acp_agent], ensure_ascii=False), encoding="utf-8")
+        acp_log = ws.parent / (ws.name + "-acp-log.jsonl")
+        if acp_log.exists():
+            acp_log.unlink()
+        os.environ["FAKE_LOG"] = str(acp_log)
+        try:
+            agents = run_json(exe, ws, ["ade", "agents", "--json"])
+            desc = next(a for a in agents if a["id"] == "fake-acp")
+            assert desc["protocol"] == "acp" and desc["available"], desc
+
+            acp_run = run_json(exe, ws, ["ade", "start", requirement, "--auto-answer", "--json"])
+            assert acp_run["status"] == "waiting_review", acp_run["status"]
+            tasks = acp_run["work_order"]["tasks"]
+            assert all(t["state"] == "done" for t in tasks), tasks
+            assert all(t["session_id"] == "acp-sess-1" for t in tasks), tasks
+            assert any("src/acp_feature.py" in t["changed_files"] for t in tasks), tasks
+            events = [json.loads(l) for l in acp_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+            methods = [e.get("event") for e in events]
+            assert "acp_session_new" in methods and "acp_prompt" in methods, events
+            perms = [e for e in events if e.get("event") == "acp_permission_response"]
+            assert perms and all(p["allowed"] for p in perms), perms
+            assert any((p.get("outcome") or {}).get("optionId") == "allow" for p in perms), perms
+
+            # 返工续跑：session/load acp-sess-1
+            acp_unit = acp_run["delivery"]["units"][0]["id"]
+            run(exe, ws, ["ade", "review", acp_run["run_id"], acp_unit, "reject", "需要调整"])
+            run(exe, ws, ["ade", "rework", acp_run["run_id"], "请调整"])
+            events = [json.loads(l) for l in acp_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+            loads = [e for e in events if e.get("event") == "acp_session_load"]
+            assert loads and loads[-1]["sid"] == "acp-sess-1", events
+
+            # 只读策略：write_file 权限请求被拒绝，不产出文件改动
+            ro_run = run_json(exe, ws, ["ade", "start", requirement, "--auto-answer", "--permission", "read_only", "--json"])
+            assert ro_run["status"] == "waiting_review", ro_run["status"]
+            assert not any("src/acp_feature.py" in t["changed_files"] for t in ro_run["work_order"]["tasks"]), ro_run["work_order"]["tasks"]
+            events = [json.loads(l) for l in acp_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+            denied = [e for e in events if e.get("event") == "acp_permission_response" and not e["allowed"]]
+            assert denied, events[-10:]
+            assert all((e.get("outcome") or {}).get("outcome") == "cancelled" for e in denied), denied
+            print("[e2e] acp direct + session/load + permission policy ok")
+        finally:
+            if old_env is None:
+                os.environ.pop("FAKE_LOG", None)
+            else:
+                os.environ["FAKE_LOG"] = old_env
+            if acp_log.exists():
+                acp_log.unlink()
+            if log_path.exists():
+                log_path.unlink()
+
         print("[e2e] ALL PASSED")
     finally:
         if os.environ.get("HARNESS_SMOKE_KEEP") == "1":

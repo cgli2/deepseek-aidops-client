@@ -103,7 +103,117 @@ pub struct AgentTaskRequest {
     pub context_files: Vec<PathBuf>,
     pub model: Option<String>,
     pub timeout_secs: Option<u64>,
+    /// 续跑既有会话的原生会话 ID（ACP 走 session/load，CLI 走 --resume 等参数）。
     pub resume_session: Option<String>,
+    /// 权限策略：透传为 CLI 权限开关或 ACP 权限请求裁决。
+    #[serde(default)]
+    pub permission: AgentPermissionPolicy,
+}
+
+/// 外部 Agent 权限档位（跨产品统一语义）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentPermissionMode {
+    /// 只读：仅允许读取/检索类工具，写操作与命令执行需被拒绝。
+    ReadOnly,
+    /// 工作区写入：允许在目标工作区内编辑与执行必要命令（默认）。
+    WorkspaceWrite,
+    /// 完全访问：跳过大部分限制，仅用于显式授权的高风险任务。
+    FullAccess,
+}
+
+impl AgentPermissionMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::ReadOnly => "只读",
+            Self::WorkspaceWrite => "工作区写入",
+            Self::FullAccess => "完全访问",
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::WorkspaceWrite => "workspace_write",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "read_only" | "readonly" | "read-only" => Some(Self::ReadOnly),
+            "workspace_write" | "workspace-write" | "write" => Some(Self::WorkspaceWrite),
+            "full_access" | "full-access" | "full" | "bypass" => Some(Self::FullAccess),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPermissionPolicy {
+    pub mode: AgentPermissionMode,
+    /// ACP 权限请求到达时是否在策略边界内自动放行；false 时未命中白名单的请求一律拒绝（fail closed）。
+    #[serde(default = "default_auto_approve")]
+    pub auto_approve_tools: bool,
+    /// 显式允许的工具名（大小写不敏感，支持子串匹配，如 "read"）。
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    /// 显式禁止的工具名（优先级高于允许列表与自动放行）。
+    #[serde(default)]
+    pub disallowed_tools: Vec<String>,
+}
+
+fn default_auto_approve() -> bool {
+    true
+}
+
+impl Default for AgentPermissionPolicy {
+    fn default() -> Self {
+        Self {
+            mode: AgentPermissionMode::WorkspaceWrite,
+            auto_approve_tools: true,
+            allowed_tools: Vec::new(),
+            disallowed_tools: Vec::new(),
+        }
+    }
+}
+
+impl AgentPermissionPolicy {
+    pub fn with_mode(mode: AgentPermissionMode) -> Self {
+        Self {
+            mode,
+            ..Self::default()
+        }
+    }
+
+    /// 判定是否允许某个工具执行。
+    ///
+    /// 规则顺序：黑名单 → 白名单（非空时仅放行命中项）→ 只读模式仅放行读取/检索类工具 →
+    /// 其余按 `auto_approve_tools` 放行。
+    pub fn allows_tool(&self, tool: &str) -> bool {
+        let tool_lower = tool.to_lowercase();
+        let matches = |list: &[String]| {
+            list.iter().any(|entry| {
+                let entry = entry.trim().to_lowercase();
+                !entry.is_empty()
+                    && (tool_lower.contains(&entry) || entry.contains(&tool_lower))
+            })
+        };
+        if matches(&self.disallowed_tools) {
+            return false;
+        }
+        if !self.allowed_tools.is_empty() {
+            return matches(&self.allowed_tools);
+        }
+        if self.mode == AgentPermissionMode::ReadOnly {
+            const READ_ONLY_HINTS: [&str; 12] = [
+                "read", "search", "grep", "glob", "list", "ls", "view", "find", "cat", "diff",
+                "status", "log",
+            ];
+            return READ_ONLY_HINTS.iter().any(|hint| tool_lower.contains(hint));
+        }
+        self.auto_approve_tools
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +347,50 @@ mod tests {
     fn role_labels_are_human_readable() {
         assert_eq!(AgentRole::Coding.label(), "编码实施");
         assert_eq!(AgentProtocol::Acp.label(), "ACP");
+    }
+
+    #[test]
+    fn permission_policy_enforces_blacklist_whitelist_and_readonly() {
+        let read_only = AgentPermissionPolicy::with_mode(AgentPermissionMode::ReadOnly);
+        assert!(read_only.allows_tool("read_file"));
+        assert!(read_only.allows_tool("search"));
+        assert!(!read_only.allows_tool("write_file"));
+        assert!(!read_only.allows_tool("shell"));
+
+        let mut whitelist = AgentPermissionPolicy::with_mode(AgentPermissionMode::WorkspaceWrite);
+        whitelist.allowed_tools = vec!["write_file".into()];
+        assert!(whitelist.allows_tool("write_file"));
+        assert!(!whitelist.allows_tool("shell"));
+
+        let mut blacklist = AgentPermissionPolicy::with_mode(AgentPermissionMode::FullAccess);
+        blacklist.disallowed_tools = vec!["rm_rf".into()];
+        assert!(!blacklist.allows_tool("rm_rf"));
+        assert!(blacklist.allows_tool("write_file"));
+
+        let mut no_auto = AgentPermissionPolicy::with_mode(AgentPermissionMode::WorkspaceWrite);
+        no_auto.auto_approve_tools = false;
+        assert!(!no_auto.allows_tool("write_file"));
+    }
+
+    #[test]
+    fn permission_mode_roundtrip() {
+        for mode in [
+            AgentPermissionMode::ReadOnly,
+            AgentPermissionMode::WorkspaceWrite,
+            AgentPermissionMode::FullAccess,
+        ] {
+            assert_eq!(AgentPermissionMode::parse(mode.as_str()), Some(mode));
+        }
+        let policy = AgentPermissionPolicy::with_mode(AgentPermissionMode::ReadOnly);
+        let json = serde_json::to_string(&policy).unwrap();
+        let back: AgentPermissionPolicy = serde_json::from_str(&json).unwrap();
+        assert_eq!(policy, back);
+        // 旧请求缺省 permission 时回退默认工作区写入策略
+        let request: AgentTaskRequest = serde_json::from_str(
+            r#"{"run_id":"r","task_id":"t","title":"x","prompt":"p","workspace":"/tmp","context_files":[],"model":null,"timeout_secs":null,"resume_session":null}"#,
+        )
+        .unwrap();
+        assert_eq!(request.permission.mode, AgentPermissionMode::WorkspaceWrite);
     }
 
     #[test]

@@ -15,8 +15,9 @@ pub mod store;
 
 pub use delivery::{build_delivery, decide_unit};
 pub use evolution::{
-    EvolutionConfig, EvolutionEngine, EvolutionProposal, EvolutionRisk, EvolutionStage,
-    EvolutionTarget, EvolutionPatchFile, SandboxReport,
+    EvolutionConfig, EvolutionEngine, EvolutionPatchFile, EvolutionProposal, EvolutionRisk,
+    EvolutionStage, EvolutionTarget, MonitoringIngestReport, SandboxReport,
+    SessionMonitoringMetrics,
 };
 pub use head::{
     answer_all_with_defaults, answer_clarification, create_requirement, evaluate_review,

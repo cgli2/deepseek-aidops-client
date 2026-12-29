@@ -22,6 +22,9 @@ pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
     pub prompt_delivery: PromptDelivery,
+    /// 续跑会话时追加的参数模板（`{session}` 会被替换为原生会话 ID）。
+    #[serde(default)]
+    pub resume_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +40,9 @@ pub struct AgentPreset {
     /// 原生配置目录（相对用户主目录）。
     pub config_dir: Option<String>,
     pub env_override: String,
+    /// 若本机存在这些 ACP 适配器可执行文件，则优先走 ACP 直连（握手失败回退 CLI）。
+    #[serde(default)]
+    pub acp_adapter_programs: Vec<String>,
     pub detail: String,
 }
 
@@ -63,10 +69,20 @@ pub struct AgentOverride {
     /// 追加的自定义 Agent（id 不在内置预设中时生效）。
     #[serde(default)]
     pub protocol: Option<AgentProtocol>,
+    /// CLI 会话续跑参数模板（覆盖预设，如 ["--resume", "{session}"]）。
+    #[serde(default)]
+    pub resume_args: Option<Vec<String>>,
+    /// ACP 直连命令与参数（覆盖或新增 ACP 入口，例如自定义 ACP 服务或适配器）。
+    #[serde(default)]
+    pub acp_command: Option<String>,
+    #[serde(default)]
+    pub acp_args: Option<Vec<String>>,
+    #[serde(default)]
+    pub acp_resume_args: Option<Vec<String>>,
 }
 
 pub fn builtin_presets() -> Vec<AgentPreset> {
-    let stream_json_cli = |program: &str, permission_mode: &str| CommandSpec {
+    let stream_json_cli = |program: &str| CommandSpec {
         program: program.into(),
         args: vec![
             "-p".into(),
@@ -74,9 +90,10 @@ pub fn builtin_presets() -> Vec<AgentPreset> {
             "stream-json".into(),
             "--verbose".into(),
             "--permission-mode".into(),
-            permission_mode.into(),
+            "{permission}".into(),
         ],
         prompt_delivery: PromptDelivery::Stdin,
+        resume_args: vec!["--resume".into(), "{session}".into()],
     };
     vec![
         AgentPreset {
@@ -98,13 +115,17 @@ pub fn builtin_presets() -> Vec<AgentPreset> {
                     "exec".into(),
                     "--json".into(),
                     "--skip-git-repo-check".into(),
+                    "-s".into(),
+                    "{permission}".into(),
                     "-".into(),
                 ],
                 prompt_delivery: PromptDelivery::Stdin,
+                resume_args: vec![],
             },
             config_dir: Some(".codex".into()),
             env_override: "HARNESS_AGENT_CODEX_CMD".into(),
-            detail: "codex exec --json，复用 ~/.codex 登录态与模型配置".into(),
+            acp_adapter_programs: vec!["codex-acp".into()],
+            detail: "codex exec --json，复用 ~/.codex 登录态与模型配置；本机有 codex-acp 时优先 ACP".into(),
         },
         AgentPreset {
             id: "claude-code".into(),
@@ -119,10 +140,11 @@ pub fn builtin_presets() -> Vec<AgentPreset> {
             ],
             preferred_protocol: AgentProtocol::Cli,
             acp: None,
-            cli: stream_json_cli("claude", "acceptEdits"),
+            cli: stream_json_cli("claude"),
             config_dir: Some(".claude".into()),
             env_override: "HARNESS_AGENT_CLAUDE_CMD".into(),
-            detail: "claude -p --output-format stream-json，复用 ~/.claude 配置".into(),
+            acp_adapter_programs: vec!["claude-code-acp".into()],
+            detail: "claude -p --output-format stream-json；本机有 claude-code-acp 时优先 ACP 直连".into(),
         },
         AgentPreset {
             id: "qoder".into(),
@@ -137,10 +159,11 @@ pub fn builtin_presets() -> Vec<AgentPreset> {
             ],
             preferred_protocol: AgentProtocol::Cli,
             acp: None,
-            cli: stream_json_cli("qoder", "accept_edits"),
+            cli: stream_json_cli("qoder"),
             config_dir: Some(".qoder".into()),
             env_override: "HARNESS_AGENT_QODER_CMD".into(),
-            detail: "qoder -p --output-format stream-json，复用 ~/.qoder 配置与会话".into(),
+            acp_adapter_programs: vec!["qoder-acp".into()],
+            detail: "qoder -p --output-format stream-json（支持 --resume 续跑）；本机有 qoder-acp 时优先 ACP".into(),
         },
         AgentPreset {
             id: "workbuddy".into(),
@@ -149,10 +172,11 @@ pub fn builtin_presets() -> Vec<AgentPreset> {
             roles: vec![AgentRole::Coding, AgentRole::Testing, AgentRole::Integration],
             preferred_protocol: AgentProtocol::Cli,
             acp: None,
-            cli: stream_json_cli("workbuddy", "accept_edits"),
+            cli: stream_json_cli("workbuddy"),
             config_dir: Some(".workbuddy".into()),
             env_override: "HARNESS_AGENT_WORKBUDDY_CMD".into(),
-            detail: "可通过 HARNESS_AGENT_WORKBUDDY_CMD 或 .harness/agents.json 指定实际命令".into(),
+            acp_adapter_programs: vec![],
+            detail: "可通过 HARNESS_AGENT_WORKBUDDY_CMD / agents.json 指定 CLI 或 ACP 入口".into(),
         },
         AgentPreset {
             id: "opencode".into(),
@@ -170,15 +194,18 @@ pub fn builtin_presets() -> Vec<AgentPreset> {
                 program: "opencode".into(),
                 args: vec!["acp".into()],
                 prompt_delivery: PromptDelivery::Stdin,
+                resume_args: vec![],
             }),
             cli: CommandSpec {
                 program: "opencode".into(),
                 args: vec!["run".into(), "--format".into(), "json".into()],
                 prompt_delivery: PromptDelivery::ArgLast,
+                resume_args: vec!["--session".into(), "{session}".into()],
             },
             config_dir: Some(".config/opencode".into()),
             env_override: "HARNESS_AGENT_OPENCODE_CMD".into(),
-            detail: "优先 ACP（opencode acp），握手失败自动降级 opencode run --format json".into(),
+            acp_adapter_programs: vec![],
+            detail: "优先 ACP（opencode acp，支持 session/load 续跑），握手失败降级 opencode run --format json".into(),
         },
     ]
 }
@@ -244,6 +271,17 @@ mod tests {
         assert_eq!(preset.preferred_protocol, AgentProtocol::Acp);
         assert!(preset.acp.is_some());
         assert_eq!(preset.cli.prompt_delivery, PromptDelivery::ArgLast);
+    }
+
+    #[test]
+    fn cli_presets_use_permission_placeholder_and_resume_args() {
+        let presets = builtin_presets();
+        let qoder = presets.iter().find(|p| p.id == "qoder").unwrap();
+        assert!(qoder.cli.args.iter().any(|a| a == "{permission}"));
+        assert_eq!(qoder.cli.resume_args, vec!["--resume", "{session}"]);
+        let codex = presets.iter().find(|p| p.id == "codex").unwrap();
+        assert!(codex.cli.args.contains(&"{permission}".to_string()));
+        assert!(!codex.acp_adapter_programs.is_empty());
     }
 
     #[test]

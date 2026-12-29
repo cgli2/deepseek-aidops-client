@@ -322,6 +322,9 @@ pub trait AgentRuntimeSet: Any + Send + Sync {
 
     /// 重新探测环境（例如用户刚刚安装了某个 CLI）。
     fn refresh(&self) {}
+
+    /// 切换配置所属工作区并重新探测（默认无操作，兼容静态 Provider）。
+    fn set_workspace(&self, _workspace: &std::path::Path) {}
 }
 
 #[cfg(test)]

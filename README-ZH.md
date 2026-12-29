@@ -116,8 +116,12 @@ aidops-desktop ade trace <run_id> --task t1 --json
 aidops-desktop ade evolve followups --json
 ```
 
-桌面端侧栏「ADE 工作台」提供同等入口。外部 Agent 可通过 `.harness/agents.json` 覆盖命令、
-参数、角色与启用状态；详情见 `docs/ADE_MULTI_AGENT_EVOLUTION_PLAN.md`。
+桌面端侧栏「ADE 工作台」提供 5 个页签：任务台（需求/运行列表）、执行监控（实时任务卡与事件流）、
+审查验收（彩色 hunk diff 与通过/驳回/返工）、Agent 舰队（新增/编辑/删除/启停/重新探测）、
+自我进化。执行监控实时展示每个任务由哪个 Agent 执行、当前状态与耗时、最近活动、工具调用次数、
+产物与接管记录；Agent 失败或超过 `HARNESS_ADE_IDLE_TIMEOUT_SECS`（默认 300 秒）无任何进展时，
+会中止卡死 Agent 并自动切换到下一个可用 Agent 接管（附接管说明与 trace 记录）。外部 Agent 配置
+保存在 `.harness/agents.json`；详情见 `docs/ADE_MULTI_AGENT_EVOLUTION_PLAN.md`。
 
 ### 真实多 Agent 协作示例
 

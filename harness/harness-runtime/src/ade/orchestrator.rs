@@ -14,7 +14,7 @@ use std::time::Duration;
 use futures::future::join_all;
 use harness_capability::agent_runtime::{
     AgentEventSink, AgentPermissionMode, AgentPermissionPolicy, AgentRole, AgentRuntimeEvent,
-    AgentRuntimeSet, AgentTaskRequest,
+    AgentRuntimeSet, AgentTaskRequest, ExternalAgentRuntime,
 };
 use harness_core::error::{Error, Result};
 use serde_json::json;
@@ -61,6 +61,8 @@ pub struct AdeOrchestrator {
     merge_gate_commands: Vec<String>,
     /// 评测语料门禁选项（`HARNESS_EVAL_GATE_REQUIRED` / `HARNESS_EVAL_MIN_PASS_RATE`）。
     eval_options: EvalRunOptions,
+    /// 任务级无进展（卡死/失联）判定秒数（`HARNESS_ADE_IDLE_TIMEOUT_SECS`，默认 300）。
+    idle_timeout_secs: u64,
 }
 
 impl AdeOrchestrator {
@@ -89,6 +91,11 @@ impl AdeOrchestrator {
                     .collect()
             })
             .unwrap_or_default();
+        let idle_timeout_secs = std::env::var("HARNESS_ADE_IDLE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(300);
         Self {
             workspace: workspace.into(),
             runtimes,
@@ -97,7 +104,41 @@ impl AdeOrchestrator {
             default_permission,
             merge_gate_commands,
             eval_options: EvalRunOptions::from_env(),
+            idle_timeout_secs,
         }
+    }
+
+    /// 覆盖任务级无进展超时秒数（用于卡死检测与自动接管）。
+    pub fn with_idle_timeout(mut self, idle_timeout_secs: u64) -> Self {
+        self.idle_timeout_secs = idle_timeout_secs.max(1);
+        self
+    }
+
+    /// 按角色列出所有可用 Agent（优先 preferred 顺序），用于失败/卡死时自动接管。
+    fn candidate_runtimes(
+        &self,
+        role: AgentRole,
+        preferred: &[String],
+    ) -> Vec<Arc<dyn ExternalAgentRuntime>> {
+        let descriptors = self.runtimes.descriptors();
+        let mut ordered = Vec::new();
+        for id in preferred {
+            if let Some(found) = descriptors.iter().find(|d| &d.id == id) {
+                if !ordered.iter().any(|d: &harness_capability::agent_runtime::AgentRuntimeDescriptor| d.id == found.id) {
+                    ordered.push(found.clone());
+                }
+            }
+        }
+        for descriptor in descriptors {
+            if !ordered.iter().any(|d| d.id == descriptor.id) {
+                ordered.push(descriptor);
+            }
+        }
+        ordered
+            .into_iter()
+            .filter(|descriptor| descriptor.available && descriptor.roles.contains(&role))
+            .filter_map(|descriptor| self.runtimes.runtime(&descriptor.id))
+            .collect()
     }
 
     pub fn with_limits(mut self, task_timeout_secs: u64, max_attempts: u32) -> Self {
@@ -340,6 +381,10 @@ impl AdeOrchestrator {
         run.status = RunStatus::Running;
         run.updated_ms = now_ms();
         store.save_run(run)?;
+        sink(AdeEvent::PlanReady {
+            run_id: run_id.clone(),
+            tasks: run.work_order.tasks.clone(),
+        });
 
         let seq = Arc::new(AtomicU64::new(store.next_trace_seq(&run_id)));
         let trace_lock = Arc::new(Mutex::new(()));
@@ -1047,37 +1092,91 @@ impl AdeOrchestrator {
     ) -> TaskResult {
         let store = self.store();
         let started_ms = now_ms();
+        let candidates = self.candidate_runtimes(task.role, &work_order.preferred_agents);
+        if candidates.is_empty() {
+            return TaskResult {
+                task_id: task.id.clone(),
+                state: TaskState::Failed,
+                assignee: None,
+                attempts: 0,
+                summary: None,
+                error: Some(format!(
+                    "未找到可用的「{}」外部 Agent：请安装 codex / claude / qoder / opencode，或在 .harness/agents.json 中配置后刷新",
+                    task.role.label()
+                )),
+                artifacts: vec![],
+                changed_files: vec![],
+                started_ms: Some(started_ms),
+                finished_ms: Some(now_ms()),
+                session_id: None,
+            };
+        }
+        let total_attempts = self.max_attempts.max(candidates.len() as u32);
+        let task_before = snapshot_changes(execution_workspace);
         let mut attempts = 0u32;
+        let mut candidate_index = 0usize;
         let mut last_error: Option<String> = None;
         let mut runtime_id: Option<String> = None;
         let mut last_session: Option<String> = None;
-        while attempts < self.max_attempts {
+        let mut prev_runtime_id: Option<String> = None;
+        let mut prev_failure_reason: Option<String> = None;
+
+        while attempts < total_attempts {
+            let runtime = candidates[candidate_index % candidates.len()].clone();
+            candidate_index += 1;
             attempts += 1;
-            let Some(runtime) = self
-                .runtimes
-                .select(task.role, &work_order.preferred_agents)
-            else {
-                return TaskResult {
-                    task_id: task.id.clone(),
-                    state: TaskState::Failed,
-                    assignee: None,
-                    attempts,
-                    summary: None,
-                    error: Some(format!(
-                        "未找到可用的「{}」外部 Agent：请安装 codex / claude / qoder / opencode，或在 .harness/agents.json 中配置后刷新",
-                        task.role.label()
-                    )),
-                    artifacts: vec![],
-                    changed_files: vec![],
-                    started_ms: Some(started_ms),
-                    finished_ms: Some(now_ms()),
-                    session_id: None,
-                };
-            };
             let descriptor = runtime.descriptor();
+
+            // 失败/卡死后切换到另一个可用 Agent：广播接管事件并留痕。
+            if let Some(previous) = prev_runtime_id.as_deref() {
+                if previous != descriptor.id {
+                    let reason = prev_failure_reason
+                        .clone()
+                        .unwrap_or_else(|| "上一执行者失败".into());
+                    trace_event(
+                        &store,
+                        seq,
+                        trace_lock,
+                        run_id,
+                        Some(task.id.clone()),
+                        "agent_takeover",
+                        json!({
+                            "from": previous,
+                            "to": descriptor.id,
+                            "reason": reason,
+                            "attempt": attempts,
+                        }),
+                    );
+                    sink(AdeEvent::TaskFailover {
+                        run_id: run_id.to_string(),
+                        task_id: task.id.clone(),
+                        from: previous.to_string(),
+                        to: descriptor.id.clone(),
+                        reason: reason.clone(),
+                    });
+                }
+            }
             runtime_id = Some(descriptor.id.clone());
-            let prompt =
-                build_task_prompt(requirement, work_order, context, task, run_id, execution_workspace);
+
+            let mut prompt = build_task_prompt(
+                requirement,
+                work_order,
+                context,
+                task,
+                run_id,
+                execution_workspace,
+            );
+            if attempts > 1 {
+                let previous = prev_runtime_id
+                    .as_deref()
+                    .unwrap_or(&descriptor.id);
+                let reason = prev_failure_reason
+                    .as_deref()
+                    .unwrap_or("上一执行者未完成");
+                prompt.push_str(&format!(
+                    "\n## 接管说明\n\n上一执行者 `{previous}` 在本次任务中失败或卡住（{reason}），由你接手继续推进。工作区可能已存在部分改动，请先检查当前状态与已有产物，在保留有效成果的基础上继续完成，避免重复劳动或覆盖已完成内容。\n"
+                ));
+            }
             if let Err(error) = store.write_prompt(run_id, &task.id, &prompt) {
                 return TaskResult {
                     task_id: task.id.clone(),
@@ -1109,6 +1208,7 @@ impl AdeOrchestrator {
                         "title": task.title,
                         "workspace": execution_workspace.to_string_lossy(),
                         "worktree": worktree.map(|worktree| worktree.branch.clone()),
+                        "takeover": attempts > 1,
                     }),
                 });
             }
@@ -1119,7 +1219,6 @@ impl AdeOrchestrator {
                 role: task.role,
             });
 
-            let before = snapshot_changes(execution_workspace);
             let context_path = store.run_dir(run_id).join("context.md");
             let resume_session = last_session.clone().or_else(|| {
                 task.resume_from
@@ -1140,6 +1239,8 @@ impl AdeOrchestrator {
                 resume_session,
                 permission: task.permission.clone(),
             };
+            let request_resume_session = request.resume_session.clone();
+            let (progress_tx, mut progress_rx) = tokio::sync::watch::channel(tokio::time::Instant::now());
             let agent_sink: AgentEventSink = {
                 let store = store.clone();
                 let run_id = run_id.to_string();
@@ -1149,6 +1250,7 @@ impl AdeOrchestrator {
                 let trace_lock = trace_lock.clone();
                 let outer_sink = sink.clone();
                 Arc::new(move |event: AgentRuntimeEvent| {
+                    let _ = progress_tx.send(tokio::time::Instant::now());
                     let traceable = !matches!(
                         event,
                         AgentRuntimeEvent::TextDelta { .. } | AgentRuntimeEvent::ReasoningDelta { .. }
@@ -1174,10 +1276,67 @@ impl AdeOrchestrator {
                 })
             };
 
-            let request_resume_session = request.resume_session.clone();
-            let outcome = runtime.run(request, agent_sink).await;
+            let mut run_future = Box::pin(runtime.run(request, agent_sink));
+            let idle = Duration::from_secs(self.idle_timeout_secs.max(1));
+            enum WaitOutcome {
+                Finished(harness_core::error::Result<harness_capability::agent_runtime::AgentRunOutcome>),
+                Stalled,
+            }
+            let waited = async {
+                let mut last = tokio::time::Instant::now();
+                loop {
+                    let deadline = last + idle;
+                    tokio::select! {
+                        result = &mut run_future => break WaitOutcome::Finished(result),
+                        changed = progress_rx.changed() => {
+                            if changed.is_ok() {
+                                last = tokio::time::Instant::now();
+                            } else {
+                                tokio::time::sleep_until(deadline).await;
+                                break WaitOutcome::Stalled;
+                            }
+                        }
+                        _ = tokio::time::sleep_until(deadline) => break WaitOutcome::Stalled,
+                    }
+                }
+            }
+            .await;
+
+            let outcome = match waited {
+                WaitOutcome::Stalled => {
+                    let _ = runtime.cancel(run_id).await;
+                    drop(run_future);
+                    let reason = format!(
+                        "Agent `{}` 在 {} 秒内无任何进展（判定卡死/失联），已中止并尝试接管",
+                        descriptor.id, self.idle_timeout_secs
+                    );
+                    trace_event(
+                        &store,
+                        seq,
+                        trace_lock,
+                        run_id,
+                        Some(task.id.clone()),
+                        "task_stalled",
+                        json!({
+                            "runtime_id": descriptor.id,
+                            "idle_timeout_secs": self.idle_timeout_secs,
+                            "attempt": attempts,
+                            "reason": reason,
+                        }),
+                    );
+                    prev_runtime_id = Some(descriptor.id.clone());
+                    prev_failure_reason = Some(reason.clone());
+                    last_error = Some(reason);
+                    if attempts < total_attempts {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    continue;
+                }
+                WaitOutcome::Finished(result) => result,
+            };
+            drop(run_future);
             let after = snapshot_changes(execution_workspace);
-            let mut changed = changed_between(&before, &after);
+            let mut changed = changed_between(&task_before, &after);
             let mut artifacts: Vec<String> = Vec::new();
             match &outcome {
                 Ok(out) => {
@@ -1244,7 +1403,9 @@ impl AdeOrchestrator {
                     last_error = Some(message);
                 }
             }
-            if attempts < self.max_attempts {
+            prev_runtime_id = Some(descriptor.id.clone());
+            prev_failure_reason = last_error.clone();
+            if attempts < total_attempts {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
         }
@@ -1533,6 +1694,7 @@ mod tests {
         WritePerTask,
         WriteShared,
         WriteSharedDisjoint,
+        Hang,
     }
 
     #[async_trait]
@@ -1621,6 +1783,11 @@ mod tests {
                         exit_code: Some(0),
                         stderr_tail: String::new(),
                     })
+                }
+                MockMode::Hang => {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
                 }
                 MockMode::WriteSharedDisjoint => {
                     let path = request.workspace.join("shared.txt");
@@ -2265,6 +2432,139 @@ mod tests {
         let report = run.merge_gate.as_ref().expect("merge gate");
         assert!(report.ok, "{report:?}");
         assert!(report.resolved_overlaps.contains(&"shared.txt".to_string()));
+    }
+
+    struct OrderedSet {
+        runtimes: Vec<Arc<dyn ExternalAgentRuntime>>,
+    }
+
+    impl AgentRuntimeSet for OrderedSet {
+        fn descriptors(&self) -> Vec<AgentRuntimeDescriptor> {
+            self.runtimes.iter().map(|runtime| runtime.descriptor()).collect()
+        }
+
+        fn runtime(&self, id: &str) -> Option<Arc<dyn ExternalAgentRuntime>> {
+            self.runtimes
+                .iter()
+                .find(|runtime| runtime.descriptor().id == id)
+                .cloned()
+        }
+    }
+
+    fn ordered_runtime(id: &str, mode: MockMode, calls: &Arc<AtomicUsize>) -> Arc<dyn ExternalAgentRuntime> {
+        Arc::new(MockRuntime {
+            id: id.into(),
+            role: AgentRole::Coding,
+            mode,
+            calls: calls.clone(),
+        })
+    }
+
+    /// 仅使用 Coding 角色的单任务工作单（快速验证接管逻辑）。
+    fn single_coding_run() -> AdeRun {
+        let mut order = parallel_work_order();
+        order.tasks.truncate(1);
+        parallel_run(order)
+    }
+
+    #[tokio::test]
+    async fn failed_agent_is_taken_over_by_backup_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let backup_calls = Arc::new(AtomicUsize::new(0));
+        let set = Arc::new(OrderedSet {
+            runtimes: vec![
+                ordered_runtime("primary", MockMode::Fail, &primary_calls),
+                ordered_runtime("backup", MockMode::WriteFile, &backup_calls),
+            ],
+        });
+        let orchestrator = AdeOrchestrator::new(dir.path(), set)
+            .with_limits(5, 1)
+            .with_idle_timeout(5);
+        let mut run = single_coding_run();
+        orchestrator
+            .execute(&mut run, Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert_eq!(run.work_order.tasks[0].state, TaskState::Done);
+        assert_eq!(run.work_order.tasks[0].assignee.as_deref(), Some("backup"));
+        assert_eq!(run.work_order.tasks[0].attempts, 2);
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backup_calls.load(Ordering::SeqCst), 1);
+        assert!(dir.path().join("src/feature.rs").is_file());
+        let trace = orchestrator.store().read_trace("run-par");
+        assert!(trace.iter().any(|record| record.kind == "agent_takeover"));
+        // 接管提示词写入后续 Agent 的提示词快照
+        let prompt = std::fs::read_to_string(
+            orchestrator.store().run_dir("run-par").join("prompts/t1.md"),
+        )
+        .unwrap();
+        assert!(prompt.contains("接管说明"));
+        assert!(prompt.contains("primary"));
+    }
+
+    #[tokio::test]
+    async fn stalled_agent_is_aborted_and_taken_over_by_backup_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let backup_calls = Arc::new(AtomicUsize::new(0));
+        let set = Arc::new(OrderedSet {
+            runtimes: vec![
+                ordered_runtime("stalled", MockMode::Hang, &primary_calls),
+                ordered_runtime("backup", MockMode::WriteFile, &backup_calls),
+            ],
+        });
+        let orchestrator = AdeOrchestrator::new(dir.path(), set)
+            .with_limits(5, 1)
+            .with_idle_timeout(1);
+        let mut run = single_coding_run();
+        orchestrator
+            .execute(&mut run, Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert_eq!(run.work_order.tasks[0].state, TaskState::Done);
+        assert_eq!(run.work_order.tasks[0].assignee.as_deref(), Some("backup"));
+        assert_eq!(run.work_order.tasks[0].attempts, 2);
+        assert_eq!(backup_calls.load(Ordering::SeqCst), 1);
+        let trace = orchestrator.store().read_trace("run-par");
+        assert!(trace.iter().any(|record| record.kind == "task_stalled"));
+        assert!(trace.iter().any(|record| record.kind == "agent_takeover"));
+        let stalled = trace
+            .iter()
+            .find(|record| record.kind == "task_stalled")
+            .unwrap();
+        assert_eq!(stalled.detail["runtime_id"], "stalled");
+        let takeover = trace
+            .iter()
+            .find(|record| record.kind == "agent_takeover")
+            .unwrap();
+        assert_eq!(takeover.detail["from"], "stalled");
+        assert_eq!(takeover.detail["to"], "backup");
+    }
+
+    #[tokio::test]
+    async fn all_agents_failed_or_stalled_fails_task_after_trying_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls_a = Arc::new(AtomicUsize::new(0));
+        let calls_b = Arc::new(AtomicUsize::new(0));
+        let set = Arc::new(OrderedSet {
+            runtimes: vec![
+                ordered_runtime("a", MockMode::Fail, &calls_a),
+                ordered_runtime("b", MockMode::Fail, &calls_b),
+            ],
+        });
+        let orchestrator = AdeOrchestrator::new(dir.path(), set)
+            .with_limits(5, 1)
+            .with_idle_timeout(2);
+        let mut run = single_coding_run();
+        orchestrator
+            .execute(&mut run, Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert_eq!(run.work_order.tasks[0].state, TaskState::Failed);
+        assert_eq!(run.work_order.tasks[0].attempts, 2);
+        assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+        assert_eq!(calls_b.load(Ordering::SeqCst), 1);
     }
 
 }

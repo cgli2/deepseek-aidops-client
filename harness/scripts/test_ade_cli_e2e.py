@@ -660,6 +660,56 @@ def main():
         assert "followup_pending" in ledger_fu and "followup_improved" in ledger_fu
         print("[e2e] monitoring follow-up loop ok")
 
+        # 14. Agent 卡死自动接管（真实挂起子进程 → 空闲超时中止 → 备份 Agent 接管完成）
+        hang_script = ws / "hang_agent.py"
+        hang_script.write_text("import time\ntime.sleep(300)\n", encoding="utf-8")
+        takeover_agents = [
+            {"id": "codex", "enabled": False},
+            {"id": "claude-code", "enabled": False},
+            {"id": "workbuddy", "enabled": False},
+            {"id": "qoder", "enabled": False},
+            {"id": "opencode", "enabled": False},
+            {
+                "id": "hang-agent",
+                "display_name": "Hang Agent",
+                "kind": "custom",
+                "command": "python",
+                "args": ["-I", str(hang_script)],
+                "prompt_delivery": "stdin",
+                "roles": ["planning", "coding", "testing", "review", "integration"],
+            },
+            {
+                "id": "backup",
+                "display_name": "Backup Agent",
+                "kind": "custom",
+                "command": "python",
+                "args": ["-I", str(script)],
+                "prompt_delivery": "stdin",
+                "roles": ["planning", "coding", "testing", "review", "integration"],
+            },
+        ]
+        agents_cfg.write_text(json.dumps(takeover_agents, ensure_ascii=False), encoding="utf-8")
+        old_idle = os.environ.get("HARNESS_ADE_IDLE_TIMEOUT_SECS")
+        os.environ["HARNESS_ADE_IDLE_TIMEOUT_SECS"] = "2"
+        try:
+            tk_run = run_json(exe, ws, ["ade", "start", requirement, "--auto-answer", "--json"])
+        finally:
+            if old_idle is None:
+                os.environ.pop("HARNESS_ADE_IDLE_TIMEOUT_SECS", None)
+            else:
+                os.environ["HARNESS_ADE_IDLE_TIMEOUT_SECS"] = old_idle
+        assert tk_run["status"] == "waiting_review", tk_run["status"]
+        tasks = tk_run["work_order"]["tasks"]
+        assert all(t["state"] == "done" for t in tasks), tasks
+        assert all(t["assignee"] == "backup" for t in tasks), tasks
+        assert all(t["attempts"] == 2 for t in tasks), tasks
+        tk_trace_path = ws / ".harness" / "ade" / "runs" / tk_run["run_id"] / "trace.jsonl"
+        tk_trace = tk_trace_path.read_text(encoding="utf-8")
+        assert "task_stalled" in tk_trace and "agent_takeover" in tk_trace
+        tk_prompt = (ws / ".harness" / "ade" / "runs" / tk_run["run_id"] / "prompts" / "t1.md").read_text(encoding="utf-8")
+        assert "接管说明" in tk_prompt and "hang-agent" in tk_prompt, tk_prompt[-600:]
+        print("[e2e] stalled agent auto takeover ok")
+
         print("[e2e] ALL PASSED")
     finally:
         if os.environ.get("HARNESS_SMOKE_KEEP") == "1":

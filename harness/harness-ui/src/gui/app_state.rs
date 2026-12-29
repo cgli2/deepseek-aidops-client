@@ -57,6 +57,8 @@ pub(super) struct AppState {
     pub(super) ade_permission: String,
     /// ADE 执行痕迹窗口：Some((run_id, task_id 过滤)) 时显示。
     pub(super) ade_trace: Option<(String, Option<String>)>,
+    /// ADE 面板辅助 UI 状态（实时投影/Agent 表单/过滤）。
+    pub(super) ade_ui: super::ade_live::AdeUiState,
     pub(super) ade_loaded_project: String,
     pub(super) ade_rx:
         Option<std::sync::mpsc::Receiver<std::result::Result<String, String>>>,
@@ -374,6 +376,7 @@ impl AppState {
             ade_proposal_note: String::new(),
             ade_permission: "workspace_write".into(),
             ade_trace: None,
+            ade_ui: super::ade_live::AdeUiState::default(),
             ade_loaded_project: String::new(),
             ade_rx: None,
             note: String::new(),

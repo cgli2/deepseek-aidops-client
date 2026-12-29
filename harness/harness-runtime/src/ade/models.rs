@@ -481,6 +481,19 @@ pub enum AdeEvent {
     HeadReady {
         run_id: String,
     },
+    /// 工作单就绪（任务清单与角色），供实时监控展示待执行/进行中/完成状态。
+    PlanReady {
+        run_id: String,
+        tasks: Vec<WorkTask>,
+    },
+    /// 任务从失败/卡死的 Agent 切换给另一个可用 Agent 接管。
+    TaskFailover {
+        run_id: String,
+        task_id: String,
+        from: String,
+        to: String,
+        reason: String,
+    },
     TaskStarted {
         run_id: String,
         task_id: String,

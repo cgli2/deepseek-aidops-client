@@ -6,6 +6,7 @@
 //! - `delivery`：收敛为最小化可视审查单元，供人类验收；
 //! - `evolution`：从真实运行证据生成改进提案，沙箱验证 + 人工批准后应用并支持回滚。
 
+pub mod agent_config;
 pub mod context;
 pub mod delivery;
 pub mod eval;
@@ -18,6 +19,10 @@ pub mod orchestrator;
 pub mod store;
 
 pub use delivery::{build_delivery, decide_unit};
+pub use agent_config::{
+    agents_config_path, load_entries, remove_entry, save_entries, set_enabled, upsert_entry,
+    AgentConfigEntry, AGENTS_CONFIG_REL,
+};
 pub use context::{
     record_shared_fact, render_task_context, ContextBudget, SharedFactStore, SHARED_FACTS_REL,
 };

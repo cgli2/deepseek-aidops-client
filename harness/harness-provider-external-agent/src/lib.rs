@@ -27,7 +27,7 @@ use crate::presets::{AgentOverride, AgentPreset, builtin_presets, load_overrides
 
 /// 工作区级外部 Agent 注册表（实现 `AgentRuntimeSet` 服务）。
 pub struct ExternalAgentProvider {
-    workspace: PathBuf,
+    workspace: RwLock<PathBuf>,
     descriptors: RwLock<Vec<AgentRuntimeDescriptor>>,
     runtimes: RwLock<HashMap<String, Arc<dyn ExternalAgentRuntime>>>,
 }
@@ -70,14 +70,14 @@ impl ExternalAgentProvider {
             descriptors.push(descriptor);
         }
         Arc::new(Self {
-            workspace: workspace.to_path_buf(),
+            workspace: RwLock::new(workspace.to_path_buf()),
             descriptors: RwLock::new(descriptors),
             runtimes: RwLock::new(runtimes),
         })
     }
 
-    pub fn workspace(&self) -> &Path {
-        &self.workspace
+    pub fn workspace(&self) -> PathBuf {
+        self.workspace.read().unwrap().clone()
     }
 }
 
@@ -91,9 +91,17 @@ impl AgentRuntimeSet for ExternalAgentProvider {
     }
 
     fn refresh(&self) {
-        let refreshed = Self::discover(&self.workspace);
+        let workspace = self.workspace.read().unwrap().clone();
+        let refreshed = Self::discover(&workspace);
         *self.descriptors.write().unwrap() = refreshed.descriptors();
         *self.runtimes.write().unwrap() = refreshed.runtimes.read().unwrap().clone();
+    }
+
+    fn set_workspace(&self, workspace: &Path) {
+        if self.workspace.read().unwrap().as_path() != workspace {
+            *self.workspace.write().unwrap() = workspace.to_path_buf();
+            self.refresh();
+        }
     }
 }
 

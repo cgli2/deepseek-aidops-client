@@ -266,7 +266,22 @@ Consumer（ADE 编排器 / UI / CLI）只依赖上述 trait，换 Provider 零�
   LF 归一化处理 Windows CRLF）；无冲突则自动合并并记录 `resolved_overlaps`，存在冲突/一方删除一方修改
   才判 `overlap_conflict` 并回滚；回滚按实际写入文件从基线恢复，不触碰用户未跟踪文件。
 
-## 12. 后续可扩展方向（非原方案待办）
+## 12. 实时监督与 Agent 舰队管理（体验补强）
+
+- **ADE 工作台重做**：五页签（任务台 / 执行监控 / 审查验收 / Agent 舰队 / 自我进化），卡片 + 双列布局、
+  状态胶囊、进度条与事件流；彩色 hunk diff、按任务过滤的执行痕迹窗口。
+- **实时观测**：编排器通过 `AdeEventSink` 推送 `RunCreated / PlanReady / TaskStarted / Agent /
+  TaskFailover / TaskFinished / DeliveryReady / RunFinished`；前端实时投影每个任务执行 Agent、
+  状态、耗时、最近活动时间、工具调用次数与工具名、改动文件/产物、摘要/错误与接管记录，运行中自动重绘。
+- **Agent 舰队管理**：`.harness/agents.json` 增/改/删/启停（运行期 `ade::agent_config`），支持自定义
+  Agent 类型/协议（自动/CLI/ACP）/命令/参数/提示词传递/续跑参数/ACP 命令/配置目录/角色；保存后
+  `AgentRuntimeSet::set_workspace + refresh` 热更新；Provider 工作区随当前项目切换自动重载。
+- **失败/卡死自动接管**：任务级空闲看门狗（`HARNESS_ADE_IDLE_TIMEOUT_SECS`，默认 300s）监听 Agent 事件
+  心跳；超时判定卡死 → `runtime.cancel` 中止并丢弃执行 → 切换下一个可用 Agent 继续（工作区与上下文保留，
+  提示词自动附加接管说明）；执行失败同样切换；按角色候选数扩展总尝试次数；每次派发/卡死/接管写入 trace
+  （`task_dispatched / task_stalled / agent_takeover`），并实时推送 `TaskFailover` 事件。
+
+## 13. 后续可扩展方向（非原方案待办）
 
 - 跨运行共享事实的更细粒度置信度衰减与冲突裁决；
 - MCP tools（而不仅是 resources）接入与按角色授权；

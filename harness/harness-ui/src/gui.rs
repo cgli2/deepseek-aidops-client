@@ -19,6 +19,7 @@ use harness_session::{CouncilEvent, CouncilTaskState, SessionEvent, SessionLog, 
 use crate::Ui;
 
 mod app;
+mod ade_live;
 mod ade_panel;
 mod app_state;
 mod code_graph;

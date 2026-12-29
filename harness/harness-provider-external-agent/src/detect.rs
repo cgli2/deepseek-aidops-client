@@ -1,0 +1,289 @@
+//! 本机命令探测（PATH + 环境变量覆盖 + 原生配置目录），不修改任何外部产品文件。
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use harness_capability::agent_runtime::AgentRuntimeDescriptor;
+
+use crate::presets::{
+    AgentOverride, AgentPreset, CommandSpec, PromptDelivery, config_dir_path,
+};
+
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+}
+
+/// 解析可执行文件：支持绝对路径、环境变量覆盖与 PATH 检索（Windows 识别 PATHEXT）。
+pub fn resolve_program(program: &str) -> Option<PathBuf> {
+    let program = program.trim().trim_matches('"');
+    if program.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(program);
+    if candidate.is_absolute() || program.contains('/') || program.contains('\\') {
+        return executable_exists(candidate).then(|| candidate.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    let exts = executable_extensions();
+    for dir in std::env::split_paths(&path_var) {
+        let base = dir.join(program);
+        if executable_exists(&base) {
+            return Some(base);
+        }
+        for ext in &exts {
+            let with_ext = dir.join(format!("{program}{ext}"));
+            if executable_exists(&with_ext) {
+                return Some(with_ext);
+            }
+        }
+    }
+    None
+}
+
+fn executable_extensions() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let mut exts = Vec::new();
+        if let Ok(pathext) = std::env::var("PATHEXT") {
+            exts.extend(
+                pathext
+                    .split(';')
+                    .filter(|e| !e.is_empty())
+                    .map(|e| e.to_ascii_lowercase()),
+            );
+        }
+        if exts.is_empty() {
+            exts = vec![
+                ".com".into(),
+                ".exe".into(),
+                ".bat".into(),
+                ".cmd".into(),
+            ];
+        }
+        exts
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn executable_exists(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// 环境变量覆盖值：允许「命令 + 固定参数」整体覆盖（如 `HARNESS_AGENT_QODER_CMD`）。
+pub fn parse_command_override(value: &str) -> Option<CommandSpec> {
+    let mut parts = split_command_line(value);
+    if parts.is_empty() {
+        return None;
+    }
+    let program = parts.remove(0);
+    Some(CommandSpec {
+        program,
+        args: parts,
+        prompt_delivery: PromptDelivery::Stdin,
+    })
+}
+
+fn split_command_line(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in value.chars() {
+        match ch {
+            '"' | '\'' if quote.is_none() => quote = Some(ch),
+            c if quote == Some(c) => quote = None,
+            c if c.is_whitespace() && quote.is_none() => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+pub fn probe_version(program: &Path) -> Option<String> {
+    use std::sync::mpsc;
+    let program = program.to_path_buf();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut cmd = std::process::Command::new(&program);
+        cmd.arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let result = cmd.output().ok().map(|output| {
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if text.is_empty() {
+                String::from_utf8_lossy(&output.stderr).trim().to_string()
+            } else {
+                text
+            }
+        });
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(Duration::from_millis(1500)) {
+        Ok(Some(text)) => {
+            let line = text.lines().next().unwrap_or("").trim().to_string();
+            (!line.is_empty()).then_some(line)
+        }
+        _ => None,
+    }
+}
+
+/// 生效配置：预设叠加覆盖后的命令与元信息。
+#[derive(Debug, Clone)]
+pub struct ResolvedAgent {
+    pub preset: AgentPreset,
+    pub cli: CommandSpec,
+    pub acp: Option<CommandSpec>,
+    pub cli_program: Option<PathBuf>,
+    pub acp_program: Option<PathBuf>,
+    pub enabled: bool,
+}
+
+pub fn resolve_agent(preset: AgentPreset, overrides: &[AgentOverride], _home: Option<&Path>) -> ResolvedAgent {
+    let mut merged = preset;
+    let mut enabled = true;
+    for item in overrides {
+        if item.id != merged.id {
+            continue;
+        }
+        if let Some(value) = item.enabled {
+            enabled = value;
+        }
+        if let Some(name) = &item.display_name {
+            merged.display_name = name.clone();
+        }
+        if let Some(roles) = &item.roles {
+            merged.roles = roles.clone();
+        }
+        if let Some(kind) = &item.kind {
+            merged.kind = kind.clone();
+        }
+        if let Some(command) = &item.command {
+            merged.cli.program = command.clone();
+            if let Some(acp) = merged.acp.as_mut() {
+                acp.program = command.clone();
+            }
+        }
+        if let Some(args) = &item.args {
+            merged.cli.args = args.clone();
+        }
+        if let Some(delivery) = item.prompt_delivery {
+            merged.cli.prompt_delivery = delivery;
+        }
+        if let Some(dir) = &item.config_dir {
+            merged.config_dir = Some(dir.clone());
+        }
+    }
+    let env_override = std::env::var(&merged.env_override).ok();
+    let mut cli = merged.cli.clone();
+    if let Some(value) = env_override.as_deref().and_then(parse_command_override) {
+        cli = value;
+    }
+    let cli_program = resolve_program(&cli.program);
+    let acp = merged.acp.clone().filter(|spec| resolve_program(&spec.program).is_some());
+    let acp_program = acp.as_ref().and_then(|spec| resolve_program(&spec.program));
+    ResolvedAgent {
+        preset: merged,
+        cli,
+        acp,
+        cli_program,
+        acp_program,
+        enabled,
+    }
+}
+
+pub fn describe(resolved: &ResolvedAgent, home: Option<&Path>) -> AgentRuntimeDescriptor {
+    let (program, protocol, available) = match (&resolved.acp_program, &resolved.cli_program) {
+        (Some(acp), _) => (acp.clone(), harness_capability::agent_runtime::AgentProtocol::Acp, resolved.enabled),
+        (None, Some(cli)) => (cli.clone(), harness_capability::agent_runtime::AgentProtocol::Cli, resolved.enabled),
+        (None, None) => (
+            PathBuf::from(&resolved.cli.program),
+            harness_capability::agent_runtime::AgentProtocol::Cli,
+            false,
+        ),
+    };
+    let version = if available {
+        resolved
+            .cli_program
+            .as_deref()
+            .or(resolved.acp_program.as_deref())
+            .and_then(probe_version)
+    } else {
+        None
+    };
+    let config_dir = resolved
+        .preset
+        .config_dir
+        .as_deref()
+        .and_then(|relative| config_dir_path(home, relative));
+    let detail = if available {
+        resolved.preset.detail.clone()
+    } else if resolved.enabled {
+        format!("未在本机发现 `{}`（已安装后刷新即可接入）", resolved.cli.program)
+    } else {
+        "已在 .harness/agents.json 中禁用".into()
+    };
+    AgentRuntimeDescriptor {
+        id: resolved.preset.id.clone(),
+        display_name: resolved.preset.display_name.clone(),
+        kind: resolved.preset.kind.clone(),
+        protocol,
+        command: program.to_string_lossy().to_string(),
+        available,
+        version,
+        config_dir,
+        roles: resolved.preset.roles.clone(),
+        detail,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_command_line_handles_quotes() {
+        assert_eq!(
+            split_command_line("\"C:/Program Files/x/cli.exe\" run --fast"),
+            vec!["C:/Program Files/x/cli.exe", "run", "--fast"]
+        );
+    }
+
+    #[test]
+    fn resolve_program_finds_existing_absolute_path() {
+        let exe = std::env::current_exe().unwrap();
+        assert!(resolve_program(&exe.to_string_lossy()).is_some());
+    }
+
+    #[test]
+    fn disabled_override_marks_agent_unavailable() {
+        let preset = crate::presets::builtin_presets().pop().unwrap();
+        let overrides = vec![AgentOverride {
+            id: preset.id.clone(),
+            enabled: Some(false),
+            ..Default::default()
+        }];
+        let resolved = resolve_agent(preset, &overrides, None);
+        assert!(!resolved.enabled);
+        let descriptor = describe(&resolved, None);
+        assert!(!descriptor.available);
+    }
+}

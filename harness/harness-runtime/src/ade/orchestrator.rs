@@ -1,0 +1,1289 @@
+//! ADE 多 Agent 编排器：任务 DAG 派发、共享上下文、监督重试、全过程留痕与交付收敛。
+//!
+//! 约束：
+//! - 只依赖 `AgentRuntimeSet` 能力接缝，不依赖具体外部 Agent Provider；
+//! - 写类任务（编码/集成）串行执行，避免并发写同一工作区；只读类任务（测试/评审/规划）允许并行；
+//! - 每次任务派发前后快照工作区变更指纹，确保审查单元对应真实改动。
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::future::join_all;
+use harness_capability::agent_runtime::{
+    AgentEventSink, AgentRole, AgentRuntimeEvent, AgentRuntimeSet, AgentTaskRequest,
+};
+use harness_core::error::{Error, Result};
+use serde_json::json;
+
+use super::delivery::{build_delivery, changed_between, decide_unit, snapshot_changes};
+use super::head::{answer_clarification, create_requirement, re_evaluate};
+use super::models::*;
+use super::store::AdeStore;
+
+const DEFAULT_TASK_TIMEOUT_SECS: u64 = 30 * 60;
+const DEFAULT_MAX_ATTEMPTS: u32 = 2;
+
+/// 任务执行结果（并发安全，不与 `AdeRun` 共享可变借用）。
+#[derive(Debug, Clone)]
+struct TaskResult {
+    task_id: String,
+    state: TaskState,
+    assignee: Option<String>,
+    attempts: u32,
+    summary: Option<String>,
+    error: Option<String>,
+    artifacts: Vec<String>,
+    changed_files: Vec<String>,
+    started_ms: Option<u64>,
+    finished_ms: Option<u64>,
+}
+
+pub struct AdeOrchestrator {
+    workspace: PathBuf,
+    runtimes: Arc<dyn AgentRuntimeSet>,
+    task_timeout_secs: u64,
+    max_attempts: u32,
+}
+
+impl AdeOrchestrator {
+    pub fn new(workspace: impl Into<PathBuf>, runtimes: Arc<dyn AgentRuntimeSet>) -> Self {
+        let task_timeout_secs = std::env::var("HARNESS_ADE_TASK_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(DEFAULT_TASK_TIMEOUT_SECS);
+        let max_attempts = std::env::var("HARNESS_ADE_MAX_ATTEMPTS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(DEFAULT_MAX_ATTEMPTS);
+        Self {
+            workspace: workspace.into(),
+            runtimes,
+            task_timeout_secs,
+            max_attempts,
+        }
+    }
+
+    pub fn with_limits(mut self, task_timeout_secs: u64, max_attempts: u32) -> Self {
+        self.task_timeout_secs = task_timeout_secs.max(1);
+        self.max_attempts = max_attempts.max(1);
+        self
+    }
+
+    pub fn workspace(&self) -> &PathBuf {
+        &self.workspace
+    }
+
+    pub fn runtimes(&self) -> Arc<dyn AgentRuntimeSet> {
+        self.runtimes.clone()
+    }
+
+    pub fn store(&self) -> AdeStore {
+        AdeStore::new(&self.workspace)
+    }
+
+    fn default_sink() -> AdeEventSink {
+        Arc::new(|_| {})
+    }
+
+    /// 从原始需求创建运行：完成头部（澄清/评审/技能绑定）。
+    /// 若头部未就绪（待澄清或评审阻断），运行停在 `NeedsClarification`，不会派发任何 Agent。
+    pub async fn start(&self, raw_requirement: &str, sink: Option<AdeEventSink>) -> Result<AdeRun> {
+        let sink = sink.unwrap_or_else(Self::default_sink);
+        let store = self.store();
+        let requirement = create_requirement(raw_requirement, &self.workspace);
+        let run_id = new_run_id();
+        let work_order = if requirement.head_ready() {
+            self.build_plan(&requirement)
+        } else {
+            empty_order(&requirement)
+        };
+        let mut run = AdeRun {
+            run_id: run_id.clone(),
+            title: requirement.title.clone(),
+            status: requirement.status,
+            created_ms: now_ms(),
+            updated_ms: now_ms(),
+            requirement,
+            work_order,
+            delivery: None,
+        };
+        store.save_run(&run)?;
+        store.append_trace(&TraceRecord {
+            seq: 1,
+            ts_ms: now_ms(),
+            run_id: run_id.clone(),
+            task_id: None,
+            runtime_id: None,
+            kind: "run_created".into(),
+            detail: json!({
+                "title": run.title,
+                "status": run.status,
+                "clarifications": run.requirement.clarifications.len(),
+                "skills": run.requirement.skills.len(),
+            }),
+        })?;
+        sink(AdeEvent::RunCreated {
+            run_id: run_id.clone(),
+            title: run.title.clone(),
+        });
+        if run.status == RunStatus::NeedsClarification {
+            sink(AdeEvent::ClarificationRequired {
+                run_id,
+                questions: run.requirement.unanswered_questions().len(),
+            });
+            return Ok(run);
+        }
+        sink(AdeEvent::HeadReady {
+            run_id: run.run_id.clone(),
+        });
+        self.execute(&mut run, sink).await?;
+        Ok(run)
+    }
+
+    /// 回答澄清问题；若头部因此就绪则自动进入实施执行。
+    pub async fn answer_clarifications(
+        &self,
+        run_id: &str,
+        answers: &[(String, String)],
+        sink: Option<AdeEventSink>,
+    ) -> Result<AdeRun> {
+        let sink = sink.unwrap_or_else(Self::default_sink);
+        let store = self.store();
+        let mut run = store.load_run(run_id)?;
+        for (question_id, answer) in answers {
+            answer_clarification(&mut run.requirement, question_id, answer);
+        }
+        re_evaluate(&mut run.requirement, &self.workspace);
+        run.updated_ms = now_ms();
+        store.append_trace(&TraceRecord {
+            seq: store.next_trace_seq(run_id),
+            ts_ms: now_ms(),
+            run_id: run_id.to_string(),
+            task_id: None,
+            runtime_id: None,
+            kind: "clarifications_answered".into(),
+            detail: json!({
+                "answers": answers.len(),
+                "status": run.requirement.status,
+                "unanswered": run.requirement.unanswered_questions().len(),
+            }),
+        })?;
+        if !run.requirement.head_ready() {
+            run.status = RunStatus::NeedsClarification;
+            store.save_run(&run)?;
+            sink(AdeEvent::ClarificationRequired {
+                run_id: run_id.to_string(),
+                questions: run.requirement.unanswered_questions().len(),
+            });
+            return Ok(run);
+        }
+        run.status = RunStatus::ReadyForImplementation;
+        if run.work_order.tasks.is_empty() {
+            run.work_order = self.build_plan(&run.requirement);
+        }
+        store.save_run(&run)?;
+        sink(AdeEvent::HeadReady {
+            run_id: run_id.to_string(),
+        });
+        self.execute(&mut run, sink).await?;
+        Ok(run)
+    }
+
+    /// 构建默认实施工作单：实施 → 测试验证 → 集成自查。
+    pub fn build_plan(&self, requirement: &Requirement) -> WorkOrder {
+        let preferred_agents = std::env::var("HARNESS_ADE_PREFERRED_AGENTS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let goal = requirement
+            .goals
+            .first()
+            .cloned()
+            .unwrap_or_else(|| requirement.title.clone());
+        let tasks = vec![
+            WorkTask {
+                id: "t1".into(),
+                title: "实施需求改动".into(),
+                role: AgentRole::Coding,
+                depends_on: vec![],
+                instruction: format!(
+                    "请根据需求目标在目标工作区完成实现：{goal}\n\
+                     - 严格遵循需求约束与已绑定经验技能；\n\
+                     - 改动保持最小必要范围，不重构无关模块；\n\
+                     - 如需依赖未安装或不可用，请如实说明，不要伪造结果。"
+                ),
+                expected_output:
+                    "完成代码改动，并在最终消息中说明：改动文件、实现要点、验证方式、未解决风险。".into(),
+                state: TaskState::Pending,
+                assignee: None,
+                attempts: 0,
+                summary: None,
+                artifacts: vec![],
+                changed_files: vec![],
+                error: None,
+                started_ms: None,
+                finished_ms: None,
+            },
+            WorkTask {
+                id: "t2".into(),
+                title: "测试与验证".into(),
+                role: AgentRole::Testing,
+                depends_on: vec!["t1".into()],
+                instruction:
+                    "针对 t1 的实施改动执行验证：运行相关编译/测试/检查命令，确认满足每条验收标准；\n\
+                     - 发现失败时先修复再重跑，并记录真实命令与输出要点；\n\
+                     - 不要通过跳过、删除或弱化测试来制造通过。"
+                        .into(),
+                expected_output: "列出实际执行的验证命令、结果（通过/失败）、失败修复说明与覆盖的验收标准。".into(),
+                state: TaskState::Pending,
+                assignee: None,
+                attempts: 0,
+                summary: None,
+                artifacts: vec![],
+                changed_files: vec![],
+                error: None,
+                started_ms: None,
+                finished_ms: None,
+            },
+            WorkTask {
+                id: "t3".into(),
+                title: "集成与自查".into(),
+                role: AgentRole::Integration,
+                depends_on: vec!["t2".into()],
+                instruction:
+                    "作为集成交付前最后一道自查：核对全部验收标准是否满足、改动是否超出约束范围、\n\
+                     是否存在未处理风险；只做必要的小修补，不要提交或推送 git。"
+                        .into(),
+                expected_output: "逐条给出验收标准核对结论、遗留风险与是否建议交付。".into(),
+                state: TaskState::Pending,
+                assignee: None,
+                attempts: 0,
+                summary: None,
+                artifacts: vec![],
+                changed_files: vec![],
+                error: None,
+                started_ms: None,
+                finished_ms: None,
+            },
+        ];
+        WorkOrder {
+            id: format!("wo-{}", now_ms()),
+            requirement_id: requirement.id.clone(),
+            goal,
+            tasks,
+            preferred_agents,
+        }
+    }
+
+    /// 按依赖执行工作单中所有 `Pending` 任务，收敛交付包并持久化。
+    pub async fn execute(&self, run: &mut AdeRun, sink: AdeEventSink) -> Result<()> {
+        let store = self.store();
+        let run_id = run.run_id.clone();
+        run.status = RunStatus::Running;
+        run.updated_ms = now_ms();
+        store.save_run(run)?;
+
+        let seq = Arc::new(AtomicU64::new(store.next_trace_seq(&run_id)));
+        let trace_lock = Arc::new(Mutex::new(()));
+        let mut context = build_context_bundle(run);
+        store.write_context(&run_id, &context)?;
+
+        loop {
+            skip_blocked_tasks(&mut run.work_order);
+            let ready: Vec<WorkTask> = run
+                .work_order
+                .tasks
+                .iter()
+                .filter(|task| task.state == TaskState::Pending && deps_done(&run.work_order, task))
+                .cloned()
+                .collect();
+            if ready.is_empty() {
+                break;
+            }
+            // 写类任务串行执行；纯只读任务（测试/评审/规划）允许并行。
+            let parallel_ok = ready.len() > 1
+                && ready
+                    .iter()
+                    .all(|task| !matches!(task.role, AgentRole::Coding | AgentRole::Integration));
+            let results: Vec<TaskResult> = if parallel_ok {
+                // 并行任务共享同一上下文快照，结果按任务 id 顺序回收。
+                let futures = ready.into_iter().map(|task| {
+                    let harness = self;
+                    let run_id = run_id.clone();
+                    let requirement = run.requirement.clone();
+                    let order = run.work_order.clone();
+                    let context = context.clone();
+                    let seq = seq.clone();
+                    let trace_lock = trace_lock.clone();
+                    let sink = sink.clone();
+                    async move {
+                        harness
+                            .run_single_task(
+                                &run_id,
+                                &requirement,
+                                &order,
+                                &context,
+                                &task,
+                                &seq,
+                                &trace_lock,
+                                &sink,
+                            )
+                            .await
+                    }
+                });
+                join_all(futures).await
+            } else {
+                let mut out = Vec::new();
+                for task in ready {
+                    out.push(
+                        self.run_single_task(
+                            &run_id,
+                            &run.requirement,
+                            &run.work_order,
+                            &context,
+                            &task,
+                            &seq,
+                            &trace_lock,
+                            &sink,
+                        )
+                        .await,
+                    );
+                }
+                out
+            };
+
+            for result in results {
+                apply_task_result(run, &mut context, &result);
+                store.write_context(&run_id, &context)?;
+                sink(AdeEvent::TaskFinished {
+                    run_id: run_id.clone(),
+                    task_id: result.task_id.clone(),
+                    ok: result.state == TaskState::Done,
+                    summary: result
+                        .summary
+                        .clone()
+                        .or_else(|| result.error.clone())
+                        .unwrap_or_default(),
+                });
+            }
+            run.updated_ms = now_ms();
+            store.save_run(run)?;
+        }
+
+        skip_blocked_tasks(&mut run.work_order);
+        let package = build_delivery(&self.workspace, &run_id, &run.requirement, &run.work_order);
+        let had_failure = run
+            .work_order
+            .tasks
+            .iter()
+            .any(|t| matches!(t.state, TaskState::Failed | TaskState::Skipped));
+        let any_done = run
+            .work_order
+            .tasks
+            .iter()
+            .any(|t| t.state == TaskState::Done);
+        run.status = if !any_done && had_failure {
+            RunStatus::Failed
+        } else {
+            RunStatus::WaitingReview
+        };
+        let units = package.units.len();
+        run.delivery = Some(package);
+        run.updated_ms = now_ms();
+        let trace_seq = seq.fetch_add(1, Ordering::SeqCst);
+        let _guard = trace_lock.lock().unwrap();
+        store.append_trace(&TraceRecord {
+            seq: trace_seq,
+            ts_ms: now_ms(),
+            run_id: run_id.clone(),
+            task_id: None,
+            runtime_id: None,
+            kind: "delivery_ready".into(),
+            detail: json!({
+                "status": run.status,
+                "units": units,
+                "failed": run.work_order.tasks.iter().filter(|t| t.state == TaskState::Failed).count(),
+            }),
+        })?;
+        drop(_guard);
+        store.save_run(run)?;
+        sink(AdeEvent::DeliveryReady {
+            run_id: run_id.clone(),
+            units,
+        });
+        sink(AdeEvent::RunFinished {
+            run_id,
+            status: run.status,
+        });
+        Ok(())
+    }
+
+    /// 人工验收：通过/驳回某个最小审查单元，并推进运行状态。
+    pub fn decide(
+        &self,
+        run_id: &str,
+        unit_id: &str,
+        decision: ReviewDecision,
+        sink: Option<AdeEventSink>,
+    ) -> Result<AdeRun> {
+        let sink = sink.unwrap_or_else(Self::default_sink);
+        let store = self.store();
+        let mut run = store.load_run(run_id)?;
+        if run.delivery.is_none() {
+            return Err(Error::Runtime(format!("运行 `{run_id}` 尚未产出交付包")));
+        }
+        if !decide_unit(&mut run, unit_id, decision.clone()) {
+            return Err(Error::Runtime(format!("审查单元 `{unit_id}` 不存在")));
+        }
+        store.append_trace(&TraceRecord {
+            seq: store.next_trace_seq(run_id),
+            ts_ms: now_ms(),
+            run_id: run_id.to_string(),
+            task_id: None,
+            runtime_id: None,
+            kind: "review_decision".into(),
+            detail: json!({ "unit_id": unit_id, "decision": decision, "status": run.status }),
+        })?;
+        store.save_run(&run)?;
+        sink(AdeEvent::ReviewUpdated {
+            run_id: run_id.to_string(),
+            status: run.status,
+        });
+        Ok(run)
+    }
+
+    /// 针对被驳回的审查单元创建返工任务并重新执行。
+    pub async fn rework(
+        &self,
+        run_id: &str,
+        note: &str,
+        sink: Option<AdeEventSink>,
+    ) -> Result<AdeRun> {
+        let sink = sink.unwrap_or_else(Self::default_sink);
+        let store = self.store();
+        let mut run = store.load_run(run_id)?;
+        let rejected: Vec<String> = run
+            .delivery
+            .as_ref()
+            .map(|pkg| {
+                pkg.rejected_units()
+                    .into_iter()
+                    .map(|unit| {
+                        let reason = match &unit.decision {
+                            ReviewDecision::Rejected { reason, .. } => reason.as_str(),
+                            _ => "",
+                        };
+                        format!("- {}（{}）：{}｜驳回原因：{}", unit.title, unit.kind.label(), unit.summary, reason)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if rejected.is_empty() && note.trim().is_empty() {
+            return Err(Error::Runtime("没有需要返工的驳回项".into()));
+        }
+        let next_idx = run.work_order.tasks.len() + 1;
+        let task_id = format!("t{next_idx}");
+        let instruction = format!(
+            "根据人工审查意见进行返工修正：\n{}\n{}",
+            rejected.join("\n"),
+            if note.trim().is_empty() {
+                String::new()
+            } else {
+                format!("补充说明：{}", note.trim())
+            }
+        );
+        run.work_order.tasks.push(WorkTask {
+            id: task_id.clone(),
+            title: "返工：按审查意见修正".into(),
+            role: AgentRole::Coding,
+            depends_on: vec![],
+            instruction,
+            expected_output: "完成修正并说明改动文件、验证结果与对每条审查意见的处理。".into(),
+            state: TaskState::Pending,
+            assignee: None,
+            attempts: 0,
+            summary: None,
+            artifacts: vec![],
+            changed_files: vec![],
+            error: None,
+            started_ms: None,
+            finished_ms: None,
+        });
+        run.delivery = None;
+        run.status = RunStatus::Running;
+        run.updated_ms = now_ms();
+        store.append_trace(&TraceRecord {
+            seq: store.next_trace_seq(run_id),
+            ts_ms: now_ms(),
+            run_id: run_id.to_string(),
+            task_id: Some(task_id),
+            runtime_id: None,
+            kind: "rework_created".into(),
+            detail: json!({ "rejected_units": rejected.len(), "note": note }),
+        })?;
+        store.save_run(&run)?;
+        sink(AdeEvent::RunCreated {
+            run_id: run_id.to_string(),
+            title: run.title.clone(),
+        });
+        self.execute(&mut run, sink).await?;
+        Ok(run)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_single_task(
+        &self,
+        run_id: &str,
+        requirement: &Requirement,
+        work_order: &WorkOrder,
+        context: &ContextBundle,
+        task: &WorkTask,
+        seq: &Arc<AtomicU64>,
+        trace_lock: &Arc<Mutex<()>>,
+        sink: &AdeEventSink,
+    ) -> TaskResult {
+        let store = self.store();
+        let started_ms = now_ms();
+        let mut attempts = 0u32;
+        let mut last_error: Option<String> = None;
+        let mut runtime_id: Option<String> = None;
+        while attempts < self.max_attempts {
+            attempts += 1;
+            let Some(runtime) = self
+                .runtimes
+                .select(task.role, &work_order.preferred_agents)
+            else {
+                return TaskResult {
+                    task_id: task.id.clone(),
+                    state: TaskState::Failed,
+                    assignee: None,
+                    attempts,
+                    summary: None,
+                    error: Some(format!(
+                        "未找到可用的「{}」外部 Agent：请安装 codex / claude / qoder / opencode，或在 .harness/agents.json 中配置后刷新",
+                        task.role.label()
+                    )),
+                    artifacts: vec![],
+                    changed_files: vec![],
+                    started_ms: Some(started_ms),
+                    finished_ms: Some(now_ms()),
+                };
+            };
+            let descriptor = runtime.descriptor();
+            runtime_id = Some(descriptor.id.clone());
+            let prompt = build_task_prompt(requirement, work_order, context, task, run_id);
+            if let Err(error) = store.write_prompt(run_id, &task.id, &prompt) {
+                return TaskResult {
+                    task_id: task.id.clone(),
+                    state: TaskState::Failed,
+                    assignee: runtime_id.clone(),
+                    attempts,
+                    summary: None,
+                    error: Some(format!("写入提示词快照失败: {error}")),
+                    artifacts: vec![],
+                    changed_files: vec![],
+                    started_ms: Some(started_ms),
+                    finished_ms: Some(now_ms()),
+                };
+            }
+            {
+                let _guard = trace_lock.lock().unwrap();
+                let _ = store.append_trace(&TraceRecord {
+                    seq: seq.fetch_add(1, Ordering::SeqCst),
+                    ts_ms: now_ms(),
+                    run_id: run_id.to_string(),
+                    task_id: Some(task.id.clone()),
+                    runtime_id: Some(descriptor.id.clone()),
+                    kind: "task_dispatched".into(),
+                    detail: json!({
+                        "attempt": attempts,
+                        "role": task.role,
+                        "protocol": descriptor.protocol,
+                        "title": task.title,
+                    }),
+                });
+            }
+            sink(AdeEvent::TaskStarted {
+                run_id: run_id.to_string(),
+                task_id: task.id.clone(),
+                runtime_id: descriptor.id.clone(),
+                role: task.role,
+            });
+
+            let before = snapshot_changes(&self.workspace);
+            let context_path = store.run_dir(run_id).join("context.md");
+            let request = AgentTaskRequest {
+                run_id: run_id.to_string(),
+                task_id: task.id.clone(),
+                title: task.title.clone(),
+                prompt,
+                workspace: self.workspace.clone(),
+                context_files: vec![context_path],
+                model: None,
+                timeout_secs: Some(self.task_timeout_secs),
+                resume_session: None,
+            };
+            let agent_sink: AgentEventSink = {
+                let store = store.clone();
+                let run_id = run_id.to_string();
+                let task_id = task.id.clone();
+                let runtime_id = descriptor.id.clone();
+                let seq = seq.clone();
+                let trace_lock = trace_lock.clone();
+                let outer_sink = sink.clone();
+                Arc::new(move |event: AgentRuntimeEvent| {
+                    let traceable = !matches!(
+                        event,
+                        AgentRuntimeEvent::TextDelta { .. } | AgentRuntimeEvent::ReasoningDelta { .. }
+                    );
+                    if traceable {
+                        let _guard = trace_lock.lock().unwrap();
+                        let record = TraceRecord {
+                            seq: seq.fetch_add(1, Ordering::SeqCst),
+                            ts_ms: now_ms(),
+                            run_id: run_id.clone(),
+                            task_id: Some(task_id.clone()),
+                            runtime_id: Some(runtime_id.clone()),
+                            kind: "agent_event".into(),
+                            detail: serde_json::to_value(&event).unwrap_or(serde_json::Value::Null),
+                        };
+                        let _ = store.append_trace(&record);
+                    }
+                    outer_sink(AdeEvent::Agent {
+                        run_id: run_id.clone(),
+                        task_id: task_id.clone(),
+                        event: event.clone(),
+                    });
+                })
+            };
+
+            let outcome = runtime.run(request, agent_sink).await;
+            let after = snapshot_changes(&self.workspace);
+            let mut changed = changed_between(&before, &after);
+            let mut artifacts: Vec<String> = Vec::new();
+            match &outcome {
+                Ok(out) => {
+                    for artifact in &out.artifacts {
+                        if !artifacts.contains(artifact) {
+                            artifacts.push(artifact.clone());
+                        }
+                        if !changed.contains(artifact)
+                            && self.workspace.join(artifact).is_file()
+                            && !artifact.starts_with(ADE_DIR_REL)
+                        {
+                            changed.push(artifact.clone());
+                        }
+                    }
+                }
+                Err(error) => {
+                    last_error = Some(format!("外部 Agent 调用失败: {error}"));
+                }
+            }
+            if let Ok(out) = outcome {
+                if out.ok {
+                    let _guard = trace_lock.lock().unwrap();
+                    let _ = store.append_trace(&TraceRecord {
+                        seq: seq.fetch_add(1, Ordering::SeqCst),
+                        ts_ms: now_ms(),
+                        run_id: run_id.to_string(),
+                        task_id: Some(task.id.clone()),
+                        runtime_id: Some(descriptor.id.clone()),
+                        kind: "task_finished".into(),
+                        detail: json!({
+                            "ok": true,
+                            "attempt": attempts,
+                            "changed_files": changed,
+                            "artifacts": artifacts,
+                        }),
+                    });
+                    return TaskResult {
+                        task_id: task.id.clone(),
+                        state: TaskState::Done,
+                        assignee: runtime_id,
+                        attempts,
+                        summary: Some(out.summary),
+                        error: None,
+                        artifacts,
+                        changed_files: changed,
+                        started_ms: Some(started_ms),
+                        finished_ms: Some(now_ms()),
+                    };
+                } else {
+                    let message = if out.stderr_tail.trim().is_empty() {
+                        format!("Agent 返回失败（exit_code={:?}）", out.exit_code)
+                    } else {
+                        out.stderr_tail.clone()
+                    };
+                    last_error = Some(message);
+                }
+            }
+            if attempts < self.max_attempts {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+        let error = last_error.unwrap_or_else(|| "未知失败".into());
+        {
+            let _guard = trace_lock.lock().unwrap();
+            let _ = store.append_trace(&TraceRecord {
+                seq: seq.fetch_add(1, Ordering::SeqCst),
+                ts_ms: now_ms(),
+                run_id: run_id.to_string(),
+                task_id: Some(task.id.clone()),
+                runtime_id: runtime_id.clone(),
+                kind: "task_failed".into(),
+                detail: json!({ "attempts": attempts, "error": error }),
+            });
+        }
+        TaskResult {
+            task_id: task.id.clone(),
+            state: TaskState::Failed,
+            assignee: runtime_id,
+            attempts,
+            summary: None,
+            error: Some(error),
+            artifacts: vec![],
+            changed_files: vec![],
+            started_ms: Some(started_ms),
+            finished_ms: Some(now_ms()),
+        }
+    }
+}
+
+fn new_run_id() -> String {
+    format!("run-{}-{}", now_ms(), uuid::Uuid::new_v4().simple().to_string()[..6].to_string())
+}
+
+fn empty_order(requirement: &Requirement) -> WorkOrder {
+    WorkOrder {
+        id: format!("wo-{}", now_ms()),
+        requirement_id: requirement.id.clone(),
+        goal: requirement.title.clone(),
+        tasks: vec![],
+        preferred_agents: vec![],
+    }
+}
+
+fn deps_done(order: &WorkOrder, task: &WorkTask) -> bool {
+    task.depends_on.iter().all(|dep| {
+        order
+            .task(dep)
+            .map(|t| t.state == TaskState::Done)
+            .unwrap_or(false)
+    })
+}
+
+fn skip_blocked_tasks(order: &mut WorkOrder) {
+    loop {
+        let mut to_skip = Vec::new();
+        for task in &order.tasks {
+            if task.state != TaskState::Pending {
+                continue;
+            }
+            let all_terminal = task.depends_on.iter().all(|dep| {
+                order
+                    .task(dep)
+                    .map(|t| !matches!(t.state, TaskState::Pending | TaskState::Running))
+                    .unwrap_or(true)
+            });
+            let any_failed = task.depends_on.iter().any(|dep| {
+                order
+                    .task(dep)
+                    .map(|t| matches!(t.state, TaskState::Failed | TaskState::Skipped))
+                    .unwrap_or(true)
+            });
+            if all_terminal && any_failed {
+                to_skip.push(task.id.clone());
+            }
+        }
+        if to_skip.is_empty() {
+            break;
+        }
+        for id in to_skip {
+            if let Some(task) = order.task_mut(&id) {
+                task.state = TaskState::Skipped;
+                task.error = Some("前置任务未成功完成".into());
+            }
+        }
+    }
+}
+
+fn build_context_bundle(run: &AdeRun) -> ContextBundle {
+    let mut artifacts = Vec::new();
+    for task in &run.work_order.tasks {
+        for artifact in task.artifacts.iter().chain(task.changed_files.iter()) {
+            if !artifacts.contains(artifact) {
+                artifacts.push(artifact.clone());
+            }
+        }
+    }
+    ContextBundle {
+        run_id: run.run_id.clone(),
+        goal: run
+            .requirement
+            .goals
+            .first()
+            .cloned()
+            .unwrap_or_else(|| run.title.clone()),
+        constraints: run.requirement.constraints.clone(),
+        acceptance: run
+            .requirement
+            .acceptance
+            .iter()
+            .map(|c| format!("{} {}", c.id, c.text))
+            .collect(),
+        skills: run.requirement.skills.clone(),
+        shared_facts: Vec::new(),
+        handoff_notes: Vec::new(),
+        artifacts,
+    }
+}
+
+fn apply_task_result(run: &mut AdeRun, context: &mut ContextBundle, result: &TaskResult) {
+    if let Some(task) = run.work_order.task_mut(&result.task_id) {
+        task.state = result.state;
+        task.assignee = result.assignee.clone();
+        task.attempts = result.attempts;
+        task.summary = result.summary.clone();
+        task.error = result.error.clone();
+        task.artifacts = result.artifacts.clone();
+        task.changed_files = result.changed_files.clone();
+        task.started_ms = result.started_ms;
+        task.finished_ms = result.finished_ms;
+    }
+    if result.state == TaskState::Done {
+        let summary = result.summary.clone().unwrap_or_default();
+        context.handoff_notes.push(HandoffNote {
+            from_task: result.task_id.clone(),
+            summary: summary.clone(),
+            artifacts: result.artifacts.clone(),
+            changed_files: result.changed_files.clone(),
+        });
+        if !summary.trim().is_empty() {
+            context.shared_facts.push(SharedFact {
+                key: format!("任务 {} 结论", result.task_id),
+                value: truncate(summary.trim(), 600),
+                source_task: result.task_id.clone(),
+            });
+        }
+        for artifact in result.artifacts.iter().chain(result.changed_files.iter()) {
+            if !context.artifacts.contains(artifact) {
+                context.artifacts.push(artifact.clone());
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_task_prompt(
+    requirement: &Requirement,
+    work_order: &WorkOrder,
+    context: &ContextBundle,
+    task: &WorkTask,
+    run_id: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# ADE 委托任务（{} / {}）\n\n你是 ADE 编排器委托的执行者，角色：{}。请直接在工作区实施并给出可验证结果。\n\n",
+        run_id,
+        task.id,
+        task.role.label()
+    ));
+    out.push_str("## 需求目标\n\n");
+    for goal in &requirement.goals {
+        out.push_str(&format!("- {goal}\n"));
+    }
+    if !requirement.non_goals.is_empty() {
+        out.push_str("\n## 非目标（不要做）\n\n");
+        for item in &requirement.non_goals {
+            out.push_str(&format!("- {item}\n"));
+        }
+    }
+    if !requirement.constraints.is_empty() {
+        out.push_str("\n## 约束\n\n");
+        for item in &requirement.constraints {
+            out.push_str(&format!("- {item}\n"));
+        }
+    }
+    out.push_str("\n## 验收标准\n\n");
+    for item in &requirement.acceptance {
+        out.push_str(&format!("- {} {}\n", item.id, item.text));
+    }
+    if !context.skills.is_empty() {
+        out.push_str("\n## 已绑定用户经验技能（必须遵循）\n\n");
+        for skill in &context.skills {
+            out.push_str(&format!(
+                "### {}（{}）\n{}\n\n",
+                skill.name, skill.skill_id, skill.excerpt
+            ));
+        }
+    }
+    if !context.shared_facts.is_empty() {
+        out.push_str("\n## 已确认事实与上游交接\n\n");
+        for fact in &context.shared_facts {
+            out.push_str(&format!("- [{}] {}：{}\n", fact.source_task, fact.key, fact.value));
+        }
+        for note in &context.handoff_notes {
+            if !note.changed_files.is_empty() {
+                out.push_str(&format!(
+                    "- 任务 {} 改动文件：{}\n",
+                    note.from_task,
+                    note.changed_files.join("、")
+                ));
+            }
+        }
+    }
+    out.push_str(&format!(
+        "\n## 当前任务：{}（{}）\n\n{}\n\n## 期望输出\n\n{}\n",
+        task.title,
+        task.role.label(),
+        task.instruction,
+        task.expected_output
+    ));
+    if let Some(task_ctx) = work_order.task(&task.id).and_then(|t| {
+        t.depends_on
+            .iter()
+            .filter_map(|dep| work_order.task(dep))
+            .filter_map(|prev| {
+                prev.summary
+                    .as_deref()
+                    .map(|s| format!("### 上游任务 {}（{}）\n{}\n\n", prev.id, prev.role.label(), truncate(s.trim(), 1200)))
+            })
+            .next()
+    }) {
+        out.push_str("\n## 直接上游交付\n\n");
+        out.push_str(&task_ctx);
+    }
+    out.push_str(
+        "\n## 执行纪律\n\n\
+         - 只修改与当前需求直接相关的文件；不要提交或推送 git；\n\
+         - 不要修改 `.harness/ade/` 下的编排记录；\n\
+         - 不得伪造验证结果；未执行的命令要明确标注未执行；\n\
+         - 最终消息请用中文给出：改动文件、实现/验证结果、对验收标准的核对、遗留风险。\n",
+    );
+    out
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// 供 UI/CLI 使用的跳转辅助：当前工作区默认存储。
+pub fn default_store(workspace: &std::path::Path) -> AdeStore {
+    AdeStore::new(workspace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use harness_capability::agent_runtime::{
+        AgentProtocol, AgentRunOutcome, AgentRuntimeDescriptor, AgentRuntimeKind,
+        ExternalAgentRuntime,
+    };
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicUsize;
+
+    struct MockRuntime {
+        id: String,
+        role: AgentRole,
+        mode: MockMode,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockMode {
+        WriteFile,
+        Fail,
+        SummaryOnly,
+    }
+
+    #[async_trait]
+    impl ExternalAgentRuntime for MockRuntime {
+        fn descriptor(&self) -> AgentRuntimeDescriptor {
+            AgentRuntimeDescriptor {
+                id: self.id.clone(),
+                display_name: self.id.clone(),
+                kind: AgentRuntimeKind::Custom,
+                protocol: AgentProtocol::Cli,
+                command: self.id.clone(),
+                available: true,
+                version: None,
+                config_dir: None,
+                roles: vec![self.role],
+                detail: String::new(),
+            }
+        }
+
+        async fn run(
+            &self,
+            request: AgentTaskRequest,
+            sink: AgentEventSink,
+        ) -> Result<AgentRunOutcome> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            sink(AgentRuntimeEvent::SessionStarted {
+                runtime_id: self.id.clone(),
+                session_id: Some("mock-session".into()),
+            });
+            match self.mode {
+                MockMode::Fail => {
+                    sink(AgentRuntimeEvent::Failed {
+                        error: "mock failure".into(),
+                    });
+                    Ok(AgentRunOutcome {
+                        ok: false,
+                        summary: String::new(),
+                        session_id: None,
+                        artifacts: vec![],
+                        exit_code: Some(1),
+                        stderr_tail: "mock failure".into(),
+                    })
+                }
+                MockMode::WriteFile => {
+                    let dir = request.workspace.join("src");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let file = dir.join("feature.rs");
+                    std::fs::write(&file, "pub fn feature() -> bool { true }\n").unwrap();
+                    sink(AgentRuntimeEvent::TextDelta {
+                        text: "已实现并验证".into(),
+                    });
+                    sink(AgentRuntimeEvent::Artifact {
+                        path: "src/feature.rs".into(),
+                        kind: "file_change".into(),
+                    });
+                    Ok(AgentRunOutcome {
+                        ok: true,
+                        summary: "已实现 src/feature.rs，验证命令：无（模拟）".into(),
+                        session_id: Some("mock-session".into()),
+                        artifacts: vec!["src/feature.rs".into()],
+                        exit_code: Some(0),
+                        stderr_tail: String::new(),
+                    })
+                }
+                MockMode::SummaryOnly => Ok(AgentRunOutcome {
+                    ok: true,
+                    summary: "验收标准已核对通过".into(),
+                    session_id: None,
+                    artifacts: vec![],
+                    exit_code: Some(0),
+                    stderr_tail: String::new(),
+                }),
+            }
+        }
+    }
+
+    struct MockSet {
+        runtimes: HashMap<String, Arc<dyn ExternalAgentRuntime>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl AgentRuntimeSet for MockSet {
+        fn descriptors(&self) -> Vec<AgentRuntimeDescriptor> {
+            self.runtimes
+                .values()
+                .map(|runtime| runtime.descriptor())
+                .collect()
+        }
+
+        fn runtime(&self, id: &str) -> Option<Arc<dyn ExternalAgentRuntime>> {
+            self.runtimes.get(id).cloned()
+        }
+    }
+
+    fn mock_set(mode: MockMode) -> (Arc<MockSet>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut runtimes: HashMap<String, Arc<dyn ExternalAgentRuntime>> = HashMap::new();
+        for (id, role) in [
+            ("codex", AgentRole::Coding),
+            ("qoder", AgentRole::Testing),
+            ("opencode", AgentRole::Integration),
+        ] {
+            runtimes.insert(
+                id.into(),
+                Arc::new(MockRuntime {
+                    id: id.into(),
+                    role,
+                    mode,
+                    calls: calls.clone(),
+                }),
+            );
+        }
+        (
+            Arc::new(MockSet {
+                runtimes,
+                calls: calls.clone(),
+            }),
+            calls,
+        )
+    }
+
+    fn ready_requirement_text() -> &'static str {
+        "## 目标\n给导出功能增加开关\n## 验收标准\n- 导出开关可切换\n- 关闭开关后不导出\n## 约束\n- 不要修改无关模块"
+    }
+
+    #[tokio::test]
+    async fn start_executes_dag_and_builds_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (set, calls) = mock_set(MockMode::WriteFile);
+        let orchestrator = AdeOrchestrator::new(dir.path(), set).with_limits(5, 1);
+        let run = orchestrator.start(ready_requirement_text(), None).await.unwrap();
+        assert_eq!(run.status, RunStatus::WaitingReview);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let tasks = &run.work_order.tasks;
+        assert_eq!(tasks.len(), 3);
+        assert!(tasks.iter().all(|t| t.state == TaskState::Done));
+        assert_eq!(tasks[0].assignee.as_deref(), Some("codex"));
+        assert_eq!(tasks[1].assignee.as_deref(), Some("qoder"));
+        assert_eq!(tasks[2].assignee.as_deref(), Some("opencode"));
+        assert!(tasks[0].changed_files.contains(&"src/feature.rs".to_string()));
+        let delivery = run.delivery.as_ref().unwrap();
+        assert!(delivery.units.iter().any(|u| u.title.contains("src/feature.rs")));
+        let trace = orchestrator.store().read_trace(&run.run_id);
+        assert!(trace.iter().any(|t| t.kind == "run_created"));
+        assert!(trace.iter().any(|t| t.kind == "task_dispatched"));
+        assert!(trace.iter().any(|t| t.kind == "task_finished"));
+        assert!(trace.iter().any(|t| t.kind == "delivery_ready"));
+        // 提示词快照落盘
+        assert!(orchestrator.store().run_dir(&run.run_id).join("prompts/t1.md").is_file());
+        assert!(orchestrator.store().run_dir(&run.run_id).join("context.md").is_file());
+        // 共享上下文包含上游交接（t2 的交接记录）
+        let context_md = std::fs::read_to_string(orchestrator.store().run_dir(&run.run_id).join("context.md")).unwrap();
+        assert!(context_md.contains("来自任务 t1"));
+    }
+
+    #[tokio::test]
+    async fn short_requirement_stops_at_clarification_then_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (set, calls) = mock_set(MockMode::WriteFile);
+        let orchestrator = AdeOrchestrator::new(dir.path(), set).with_limits(5, 1);
+        let run = orchestrator.start("做个导出", None).await.unwrap();
+        assert_eq!(run.status, RunStatus::NeedsClarification);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!run.requirement.clarifications.is_empty());
+
+        // 按默认选项回答所有问题（补齐验收与范围约束后头部才可通过）
+        let answers: Vec<(String, String)> = run
+            .requirement
+            .clarifications
+            .iter()
+            .map(|q| (q.id.clone(), q.options.first().cloned().unwrap_or_default()))
+            .collect();
+        let resumed = orchestrator
+            .answer_clarifications(&run.run_id, &answers, None)
+            .await
+            .unwrap();
+        assert_eq!(resumed.status, RunStatus::WaitingReview);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn failing_agent_marks_task_failed_and_dependents_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (set, _) = mock_set(MockMode::Fail);
+        let orchestrator = AdeOrchestrator::new(dir.path(), set).with_limits(5, 1);
+        let run = orchestrator.start(ready_requirement_text(), None).await.unwrap();
+        assert_eq!(run.status, RunStatus::Failed);
+        assert_eq!(run.work_order.tasks[0].state, TaskState::Failed);
+        assert_eq!(run.work_order.tasks[1].state, TaskState::Skipped);
+        assert_eq!(run.work_order.tasks[2].state, TaskState::Skipped);
+        let delivery = run.delivery.as_ref().unwrap();
+        assert!(delivery.units.iter().any(|u| u.kind == ReviewUnitKind::Risk));
+    }
+
+    #[tokio::test]
+    async fn review_reject_and_rework_creates_new_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let (set, calls) = mock_set(MockMode::WriteFile);
+        let orchestrator = AdeOrchestrator::new(dir.path(), set).with_limits(5, 1);
+        let run = orchestrator.start(ready_requirement_text(), None).await.unwrap();
+        let unit_id = run.delivery.as_ref().unwrap().units[0].id.clone();
+        let updated = orchestrator
+            .decide(
+                &run.run_id,
+                &unit_id,
+                ReviewDecision::Rejected {
+                    reason: "改动范围过大".into(),
+                    decided_ms: now_ms(),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(updated.status, RunStatus::ChangesRequested);
+        let reworked = orchestrator
+            .rework(&run.run_id, "请缩小改动范围", None)
+            .await
+            .unwrap();
+        assert_eq!(reworked.work_order.tasks.len(), 4);
+        assert_eq!(reworked.work_order.tasks[3].state, TaskState::Done);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(reworked.status, RunStatus::WaitingReview);
+    }
+
+    #[tokio::test]
+    async fn approving_all_units_completes_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (set, _) = mock_set(MockMode::WriteFile);
+        let orchestrator = AdeOrchestrator::new(dir.path(), set).with_limits(5, 1);
+        let run = orchestrator.start(ready_requirement_text(), None).await.unwrap();
+        let unit_ids: Vec<String> = run
+            .delivery
+            .as_ref()
+            .unwrap()
+            .units
+            .iter()
+            .map(|u| u.id.clone())
+            .collect();
+        let mut last = run;
+        for unit_id in unit_ids {
+            last = orchestrator
+                .decide(
+                    &last.run_id,
+                    &unit_id,
+                    ReviewDecision::Approved {
+                        note: "ok".into(),
+                        decided_ms: now_ms(),
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+        assert_eq!(last.status, RunStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn missing_runtime_fails_clearly() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = Arc::new(MockSet {
+            runtimes: HashMap::new(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let orchestrator = AdeOrchestrator::new(dir.path(), empty).with_limits(5, 1);
+        let run = orchestrator.start(ready_requirement_text(), None).await.unwrap();
+        assert_eq!(run.status, RunStatus::Failed);
+        assert!(run.work_order.tasks[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("未找到可用"));
+    }
+
+    #[test]
+    fn summary_only_mock_compiles() {
+        let (set, _) = mock_set(MockMode::SummaryOnly);
+        assert!(set.runtime("codex").is_some());
+    }
+}

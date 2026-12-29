@@ -1,0 +1,401 @@
+//! CLI 子进程运行时：受监督地启动本机 Agent CLI，解析流式输出为统一事件。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use harness_capability::agent_runtime::{
+    AgentEventSink, AgentRunOutcome, AgentRuntimeDescriptor, AgentRuntimeEvent, AgentTaskRequest,
+    ExternalAgentRuntime,
+};
+use harness_core::error::{Error, Result};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::parse::parse_line;
+use crate::presets::{CommandSpec, PromptDelivery};
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+pub struct CliRuntime {
+    descriptor: AgentRuntimeDescriptor,
+    spec: CommandSpec,
+    program: PathBuf,
+    cancel: Arc<Mutex<HashMap<String, CancellationToken>>>,
+}
+
+impl CliRuntime {
+    pub fn new(descriptor: AgentRuntimeDescriptor, spec: CommandSpec, program: PathBuf) -> Self {
+        Self {
+            descriptor,
+            spec,
+            program,
+            cancel: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn build_args(&self, request: &AgentTaskRequest) -> Vec<String> {
+        let mut args = self.spec.args.clone();
+        if let Some(model) = request.model.as_deref().filter(|m| !m.trim().is_empty()) {
+            // 通用模型透传：多数 CLI 遵循 `--model`，未识别的命令可通过 .harness/agents.json 覆盖参数。
+            args.push("--model".into());
+            args.push(model.to_string());
+        }
+        if self.spec.prompt_delivery == PromptDelivery::ArgLast {
+            args.push(request.prompt.clone());
+        }
+        args
+    }
+}
+
+#[async_trait]
+impl ExternalAgentRuntime for CliRuntime {
+    fn descriptor(&self) -> AgentRuntimeDescriptor {
+        self.descriptor.clone()
+    }
+
+    async fn run(
+        &self,
+        request: AgentTaskRequest,
+        sink: AgentEventSink,
+    ) -> Result<AgentRunOutcome> {
+        let token = CancellationToken::new();
+        {
+            let mut map = self.cancel.lock().unwrap();
+            map.insert(request.run_id.clone(), token.clone());
+        }
+        let result = self.run_inner(&request, sink, token.clone()).await;
+        {
+            let mut map = self.cancel.lock().unwrap();
+            map.remove(&request.run_id);
+        }
+        result
+    }
+
+    async fn cancel(&self, run_id: &str) -> Result<()> {
+        if let Some(token) = self.cancel.lock().unwrap().get(run_id) {
+            token.cancel();
+        }
+        Ok(())
+    }
+}
+
+impl CliRuntime {
+    async fn run_inner(
+        &self,
+        request: &AgentTaskRequest,
+        sink: AgentEventSink,
+        cancel: CancellationToken,
+    ) -> Result<AgentRunOutcome> {
+        use tokio::process::Command;
+        let mut command = Command::new(&self.program);
+        command
+            .args(self.build_args(request))
+            .current_dir(&request.workspace)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            command.creation_flags(0x0800_0000);
+        }
+        let mut child = command.spawn().map_err(|e| {
+            Error::Subagent(format!(
+                "启动外部 Agent `{}` 失败: {e}",
+                self.descriptor.id
+            ))
+        })?;
+
+        if self.spec.prompt_delivery == PromptDelivery::Stdin {
+            if let Some(mut stdin) = child.stdin.take() {
+                let prompt = request.prompt.clone();
+                // 写失败说明对端已退出，交给后续 exit 状态归因。
+                let _ = stdin.write_all(prompt.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+        }
+
+        sink(AgentRuntimeEvent::SessionStarted {
+            runtime_id: self.descriptor.id.clone(),
+            session_id: None,
+        });
+        sink(AgentRuntimeEvent::Status {
+            message: format!("已启动 {}", self.descriptor.display_name),
+        });
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Subagent("stdout 不可用".into()))?;
+        let stderr = child.stderr.take();
+        let stderr_task = stderr.map(|stderr| {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr).lines();
+                let mut tail: Vec<String> = Vec::new();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    tail.push(line);
+                    if tail.len() > 120 {
+                        tail.remove(0);
+                    }
+                }
+                tail.join("\n")
+            })
+        });
+
+        let timeout = request
+            .timeout_secs
+            .filter(|s| *s > 0)
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_TIMEOUT);
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+
+        let mut reader = BufReader::new(stdout).lines();
+        let mut session_id: Option<String> = None;
+        let mut summary: Option<String> = None;
+        let mut text_accum = String::new();
+        let mut artifacts: Vec<String> = Vec::new();
+        let mut failed: Option<String> = None;
+        let mut ok_hint: Option<bool> = None;
+        let mut cancelled = false;
+        let mut timed_out = false;
+
+        loop {
+            tokio::select! {
+                _ = &mut deadline => {
+                    timed_out = true;
+                    let _ = child.kill().await;
+                    break;
+                }
+                _ = cancel.cancelled() => {
+                    cancelled = true;
+                    let _ = child.kill().await;
+                    break;
+                }
+                line = reader.next_line() => {
+                    match line {
+                        Ok(Some(line)) => {
+                            let parsed = parse_line(&line, &self.descriptor.id);
+                            if let Some(id) = parsed.session_id {
+                                session_id = Some(id);
+                            }
+                            if let Some(text) = parsed.summary_candidate {
+                                summary = Some(text);
+                            }
+                            if let Some(ok) = parsed.ok_hint {
+                                ok_hint = Some(ok);
+                            }
+                            if let Some(err) = parsed.failed {
+                                failed = Some(err);
+                            }
+                            for event in parsed.events {
+                                if let AgentRuntimeEvent::TextDelta { text } = &event {
+                                    text_accum.push_str(text);
+                                }
+                                if let AgentRuntimeEvent::Artifact { path, .. } = &event {
+                                    if !artifacts.contains(path) {
+                                        artifacts.push(path.clone());
+                                    }
+                                }
+                                sink(event);
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            failed = Some(format!("读取 Agent 输出失败: {error}"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let exit_code = if timed_out || cancelled {
+            None
+        } else {
+            let waited: Option<i32> = tokio::select! {
+                _ = &mut deadline => {
+                    timed_out = true;
+                    let _ = child.kill().await;
+                    None
+                }
+                status = child.wait() => match status {
+                    Ok(status) => status.code(),
+                    Err(error) => {
+                        failed.get_or_insert_with(|| format!("等待 Agent 退出失败: {error}"));
+                        Some(-1)
+                    }
+                }
+            };
+            waited
+        };
+        let stderr_tail = match stderr_task {
+            Some(task) => tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+
+        let summary_text = summary.unwrap_or_else(|| text_accum.trim().to_string());
+        let ok = !timed_out
+            && !cancelled
+            && failed.is_none()
+            && ok_hint != Some(false)
+            && exit_code.unwrap_or(0) == 0;
+        if timed_out {
+            failed = Some(format!("执行超时（{} 秒）", timeout.as_secs()));
+        } else if cancelled {
+            failed = Some("执行已被取消".into());
+        } else if !ok && failed.is_none() {
+            failed = Some(format!(
+                "Agent 以非零状态退出（code={:?}）{}",
+                exit_code,
+                if stderr_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", tail_chars(&stderr_tail, 400))
+                }
+            ));
+        }
+
+        if let Some(error) = &failed {
+            sink(AgentRuntimeEvent::Failed {
+                error: error.clone(),
+            });
+        } else {
+            sink(AgentRuntimeEvent::Finished {
+                summary: summary_text.clone(),
+                session_id: session_id.clone(),
+                artifacts: artifacts.clone(),
+            });
+        }
+
+        Ok(AgentRunOutcome {
+            ok,
+            summary: summary_text,
+            session_id,
+            artifacts,
+            exit_code,
+            stderr_tail: if failed.is_some() {
+                failed.unwrap_or_default()
+            } else {
+                stderr_tail
+            },
+        })
+    }
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    text.chars().skip(count - max_chars).collect()
+}
+
+/// 测试与本地预留的通用事件通道辅助。
+#[allow(dead_code)]
+pub(crate) async fn collect_events(
+    mut rx: mpsc::UnboundedReceiver<AgentRuntimeEvent>,
+) -> Vec<AgentRuntimeEvent> {
+    let mut out = Vec::new();
+    while let Some(event) = rx.recv().await {
+        out.push(event);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detect::home_dir;
+
+    fn make_runtime(program: &str, args: Vec<&str>, delivery: PromptDelivery) -> Option<CliRuntime> {
+        let resolved = crate::detect::resolve_program(program)?;
+        let descriptor = AgentRuntimeDescriptor {
+            id: "test".into(),
+            display_name: "Test".into(),
+            kind: harness_capability::agent_runtime::AgentRuntimeKind::Custom,
+            protocol: harness_capability::agent_runtime::AgentProtocol::Cli,
+            command: resolved.to_string_lossy().to_string(),
+            available: true,
+            version: None,
+            config_dir: home_dir(),
+            roles: vec![harness_capability::agent_runtime::AgentRole::Coding],
+            detail: String::new(),
+        };
+        Some(CliRuntime::new(
+            descriptor,
+            CommandSpec {
+                program: program.into(),
+                args: args.into_iter().map(ToString::to_string).collect(),
+                prompt_delivery: delivery,
+            },
+            resolved,
+        ))
+    }
+
+    fn request(workspace: PathBuf, prompt: &str) -> AgentTaskRequest {
+        AgentTaskRequest {
+            run_id: "run-1".into(),
+            task_id: "task-1".into(),
+            title: "t".into(),
+            prompt: prompt.into(),
+            workspace,
+            context_files: vec![],
+            model: None,
+            timeout_secs: Some(10),
+            resume_session: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_runtime_runs_real_process_and_streams_events() {
+        let runtime = make_runtime("cmd", vec!["/C", "echo", "hello-agent"], PromptDelivery::ArgLast);
+        let Some(runtime) = runtime else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        let sink: AgentEventSink = Arc::new(move |event| {
+            seen_clone.lock().unwrap().push(event);
+        });
+        let outcome = runtime.run(request(dir.path().to_path_buf(), "ignored"), sink).await.unwrap();
+        assert!(outcome.ok, "stderr={}", outcome.stderr_tail);
+        assert!(outcome.summary.contains("hello-agent"));
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, AgentRuntimeEvent::Finished { .. })));
+    }
+
+    #[tokio::test]
+    async fn cli_runtime_reports_timeout() {
+        let runtime = if cfg!(windows) {
+            // ping 带 -n 6 ≈ 5 秒，超时设为 1 秒
+            make_runtime("cmd", vec!["/C", "ping", "-n", "6", "127.0.0.1"], PromptDelivery::Stdin)
+        } else {
+            make_runtime("sh", vec!["-c", "sleep 5"], PromptDelivery::Stdin)
+        };
+        let Some(runtime) = runtime else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = request(dir.path().to_path_buf(), "ignored");
+        req.timeout_secs = Some(1);
+        let outcome = runtime
+            .run(req, Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert!(!outcome.ok);
+        assert!(outcome.stderr_tail.contains("超时"), "{}", outcome.stderr_tail);
+    }
+}

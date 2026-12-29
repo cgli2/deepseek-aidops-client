@@ -19,6 +19,7 @@ use harness_session::{CouncilEvent, CouncilTaskState, SessionEvent, SessionLog, 
 use crate::Ui;
 
 mod app;
+mod ade_panel;
 mod app_state;
 mod code_graph;
 mod composer;
@@ -134,6 +135,8 @@ pub struct EguiUi {
     git: Arc<dyn harness_capability::git::Git>,
     /// 长时程任务控制面：GUI 只做查询、提交与 HITL 决策，执行仍由 runtime 持久化编排。
     long_horizon: Arc<LongHorizonManager>,
+    /// ADE 外部 Agent 运行时注册表（只读能力接缝，UI 仅展示与触发）。
+    agent_runtimes: Arc<dyn harness_capability::agent_runtime::AgentRuntimeSet>,
     /// 独立 tokio runtime（析构安全包装）：记忆面板驱动资产服务的异步查询（原生走文件 IO、
     /// 后端走网络）。注意 GUI 事件循环本身运行在 `#[tokio::main]` 的 runtime 主线程内，
     /// 不可在该线程直接 `block_on` 另一 runtime（会触发 "Cannot start a runtime from
@@ -201,6 +204,7 @@ impl EguiUi {
         fs: Arc<dyn harness_capability::fs::Fs>,
         git: Arc<dyn harness_capability::git::Git>,
         long_horizon: Arc<LongHorizonManager>,
+        agent_runtimes: Arc<dyn harness_capability::agent_runtime::AgentRuntimeSet>,
     ) -> Self {
         Self {
             sink,
@@ -219,6 +223,7 @@ impl EguiUi {
             fs,
             git,
             long_horizon,
+            agent_runtimes,
             rt: UiRuntime::new("harness-ui-mem"),
         }
     }

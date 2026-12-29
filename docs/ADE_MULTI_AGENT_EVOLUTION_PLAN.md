@@ -1,0 +1,165 @@
+# ADE 多 Agent 协作与自我迭代重构方案（已落地首版）
+
+> 状态：Phase 1 核心闭环已实现并通过单元测试；后续阶段见 §8。
+> 目标：把 `deepseek-aidops-stable`（harness）从「单 Agent 桌面运行时」升级为
+> **ADE（Agentic Development Environment）**：人类只管头尾，中间实施/测试/集成
+> 交给 Codex / Claude Code / Qoder / WorkBuddy / OpenCode 等多 Agent；并让系统能基于
+> 真实运行证据递归自我改进。
+
+## 1. 决策基线
+
+| 议题 | 决策 |
+| --- | --- |
+| 首期范围 | 全面并行分阶段（契约 → 适配/编排 → 头尾工作流/UI → 自我进化） |
+| 外部 Agent 接入 | 标准协议（ACP）优先，握手失败或未提供时自动降级为受监督 CLI 子进程 |
+| 自我迭代门槛 | 提案 → 沙箱验证 → **人工批准** → 应用（自动备份）→ 可回滚；永不自动改写运行中系统 |
+
+## 2. 分层架构
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ 头（人 + 平台）  需求规划澄清 → 专业评审 → 用户经验技能绑定          │
+│                  harness-runtime::ade::head / models                 │
+├──────────────────────────────────────────────────────────────────────┤
+│ 中（多 Agent）   WorkOrder DAG → 能力路由 → 外部 Agent 运行时        │
+│                  harness-runtime::ade::orchestrator                  │
+│                  ▲ 只依赖 harness-capability::agent_runtime 接缝      │
+│                  │                                                    │
+│   Provider：harness-provider-external-agent                          │
+│     ├─ detect/presets：探测 CLI + 只读原生配置目录 + .harness/agents.json │
+│     ├─ acp：stdio JSON-RPC（initialize / session/new / session/prompt）│
+│     └─ cli：受监督子进程 + stream-json 容错解析（超时/取消/重试）     │
+├──────────────────────────────────────────────────────────────────────┤
+│ 尾（人 + 平台）   DeliveryPackage → 最小审查单元（文件改动/验收核对/风险）│
+│                  → 通过/驳回 → 返工任务 → 再收敛                     │
+│                  harness-runtime::ade::delivery                      │
+├──────────────────────────────────────────────────────────────────────┤
+│ 自我迭代         证据 → 提案 → 隔离沙箱验证 → 人工批准 → 应用/回滚   │
+│                  harness-runtime::ade::evolution                     │
+│                  （支持 self_target=true 的 aidops-stable 自身改进）  │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+## 3. 能力接缝（Definition）
+
+`harness-capability/src/agent_runtime.rs`：
+
+- `AgentRuntimeKind`：Codex / ClaudeCode / Qoder / WorkBuddy / OpenCode / Custom
+- `AgentProtocol`：`Acp` / `Cli`
+- `AgentRole`：规划 / 编码实施 / 测试验证 / 评审 / 集成
+- `AgentRuntimeDescriptor`：可用性、协议、版本、原生配置目录、角色、说明
+- `AgentTaskRequest` / `AgentRuntimeEvent` / `AgentRunOutcome`
+- `trait ExternalAgentRuntime`：`descriptor`、`run`（流式事件 + 结果）、`cancel`
+- `trait AgentRuntimeSet`：`descriptors`、`runtime(id)`、`select(role, preferred)`、`refresh`
+
+Consumer（ADE 编排器 / UI / CLI）只依赖上述 trait，换 Provider 零改动。
+
+## 4. 外部 Agent Provider
+
+`harness-provider-external-agent`：
+
+| Agent | 预设协议 | CLI 调用 | 原生配置目录（只读复用） |
+| --- | --- | --- | --- |
+| Codex | CLI | `codex exec --json --skip-git-repo-check -`（stdin） | `~/.codex` |
+| Claude Code | CLI | `claude -p --output-format stream-json --verbose --permission-mode acceptEdits` | `~/.claude` |
+| Qoder | CLI | `qoder -p --output-format stream-json --verbose --permission-mode accept_edits` | `~/.qoder` |
+| WorkBuddy | CLI | `workbuddy -p --output-format stream-json ...`（可覆盖） | `~/.workbuddy` |
+| OpenCode | **ACP 优先** | `opencode acp` → 握手失败降级 `opencode run --format json` | `~/.config/opencode` |
+
+- 覆盖配置：`~/.harness/agents.json`、`<workspace>/.harness/agents.json`、`HARNESS_AGENTS_CONFIG`；
+  支持 `enabled / command / args / prompt_delivery / roles / config_dir / display_name`，也可注册自定义 Agent。
+- 环境变量覆盖命令：`HARNESS_AGENT_{CODEX|CLAUDE|QODER|WORKBUDDY|OPENCODE}_CMD`。
+- 输出解析：兼容 Claude/Qoder `stream-json`、Codex `exec --json`、OpenCode JSON 事件；未知行退化为文本增量。
+- 监督：整体超时（默认 1800s，可用 `HARNESS_ADE_TASK_TIMEOUT_SECS` 配置）、取消、stderr 尾部归因、失败重试（默认 2 次，`HARNESS_ADE_MAX_ATTEMPTS`）。
+
+## 5. ADE 工作流（人管头尾）
+
+### 5.1 头：需求规划澄清 / 专业评审 / 技能绑定
+
+1. `create_requirement(raw, workspace)` 确定性解析 Markdown 小节：目标 / 非目标 / 约束 / 验收标准。
+2. 规划澄清：缺验收标准、描述过短、未限定范围时生成最多 3 个问题（带建议默认选项）；未回答前**不派发任何 Agent**。
+3. 专业评审：五维度（需求完整性 / 验收可测性 / 风险与边界 / 技能匹配 / 执行可行性），区分通过 / 有风险 / 阻断。
+4. 技能绑定：只读扫描 `extensions/skill-packs/**/SKILL.md`、`.harness-memory/skills/**`、
+   `.harness/experience-templates/*.md`，按关键词重合 + 基线模板打分绑定，注入共享上下文与任务提示词。
+   - 基线模板：`harness/extensions/skill-packs/ade-delivery-experience/SKILL.md`
+     （固化「头尾管控 / 事实优先 / 验证证据 / 机制门禁 / 彻底方案 / 可回溯」）。
+   - 被驳回经验可经自我进化固化为新模板，后续运行自动命中。
+
+### 5.2 中：多 Agent 委托与监督
+
+- 默认工作单 DAG：`t1 实施(Coding) → t2 测试验证(Testing) → t3 集成自查(Integration)`。
+- 能力路由：`AgentRuntimeSet::select(role, preferred)`；`HARNESS_ADE_PREFERRED_AGENTS` 指定优先顺序。
+- 写类任务（编码/集成）串行，只读类（测试/评审/规划）可并行，避免并发写同一工作区。
+- 共享上下文：`context.md` + 提示词快照 `prompts/<task>.md`；每任务完成后交接摘要、改动文件、产物自动进入共享上下文与下游提示词。
+- 变更归因：任务前后对工作区 git 可见改动做内容哈希指纹对比，产出真实 `changed_files`（不把用户既有未提交改动算到 Agent 头上）。
+- 失败处理：重试后仍失败 → 任务标记 Failed，后继任务 Skipped，交付包出现高风险单元；缺少可用 Agent 时给出明确安装/配置指引。
+
+### 5.3 尾：最小化可视审查单元
+
+- `FileDiff`：按文件聚合真实 diff 摘要 + 风险分级（敏感路径/大改动为 High/Medium）。
+- `AcceptanceCheck`：逐条验收标准 + 自动匹配的测试/集成证据（无证据标注「待人工确认」）。
+- `Risk`：失败/跳过/重试/头部阻断项（无问题时不出现）。
+- `Summary`：目标、任务执行表、验证证据、评审提示。
+- 人工决策：通过 / 驳回（带原因）；全部通过 → `Completed`；任一驳回 → `ChangesRequested`，
+  `rework()` 自动追加返工任务并重新执行、重建审查单元。
+
+## 6. 留痕与持久化
+
+`.harness/ade/runs/<run_id>/`：
+
+- `run.json`：需求、评审、技能、工作单、交付包、状态（原子写）
+- `context.md`：共享上下文可读投影
+- `trace.jsonl`：`run_created / clarifications_answered / task_dispatched / agent_event / task_finished / task_failed / rework_created / review_decision / delivery_ready`
+- `prompts/<task>.md`：下发给外部 Agent 的完整提示词快照
+
+## 7. 自我迭代 / 递归改进
+
+`.harness/evolution/`：
+
+- `proposals/<id>.json`：提案状态机 `Proposed → SandboxVerified → Approved → Applied → RolledBack`（或 `Rejected`）
+- `sandbox/<id>/`：隔离工作区副本（跳过 target/node_modules/.git/.harness 等），先写补丁再执行验证命令
+- `backups/<id>/`：应用前原文件备份
+- `ledger.jsonl`：每次流转留痕（为何改、证据、谁批准、验证了什么）
+
+强制门槛：
+
+1. 未通过沙箱验证（真实命令全部退出 0）不能批准；
+2. 未人工批准不能应用；
+3. 应用自动备份，可随时回滚；
+4. 所有补丁路径做越界校验（禁止绝对路径与 `..`）。
+
+来源：
+
+- `EvolutionEngine::propose_from_run(run)`：
+  - 失败任务 → 配置修复提案（配置/可用性）；
+  - 被驳回审查单元 → 自动生成 `.harness/experience-templates/<run_id>.md` 经验模板补丁
+    （低风险，批准应用后下次需求自动绑定，形成闭环）。
+- `EvolutionEngine::propose_self_iteration(...)`：显式 `self_target=true`，用于 aidops-stable 自身代码/配置/技能改进。
+- 验证命令配置：`HARNESS_EVOLUTION_VERIFY_CMD`（多条用 `;;` 分隔），如
+  `cargo test -p harness-runtime --lib ade::`。
+
+## 8. 使用入口
+
+- CLI（无 GUI，自动 Headless）：
+  ```
+  aidops-desktop ade agents [--json]
+  aidops-desktop ade start "## 目标\n...\n## 验收标准\n- ...\n## 约束\n- ..." [--auto-answer] [--json]
+  aidops-desktop ade answer <run_id> --defaults | <qid=answer...>
+  aidops-desktop ade runs [--json]
+  aidops-desktop ade show <run_id>
+  aidops-desktop ade review <run_id> <unit_id> <approve|reject> [备注...]
+  aidops-desktop ade rework <run_id> [说明...]
+  aidops-desktop ade evolve list | from-run <run_id> | propose ... | validate <id> [--cmd ...] | approve <id> | apply <id> | rollback <id>
+  ```
+- GUI：侧栏「ADE 工作台」四个页签：任务台（头）/ 执行与验收（中/尾）/ Agent 舰队 / 自我进化。
+
+## 9. 后续阶段（待迭代）
+
+- **P2 上下文共享增强**：跨运行共享事实库与 MCP 资源；对超长上下文做摘要/引用而非全量重放。
+- **P2 审查单元增强**：按 diff hunk 生成更小粒度单元；前端可视化 diff；一键跳转执行痕迹。
+- **P2 外部 Agent 深化**：Claude Code / Qoder 的 ACP 适配器直连（若其发布 ACP 模式）；
+  会话恢复（resume_session）与权限策略透传。
+- **P3 并行写入隔离**：对独立写任务使用 git worktree 隔离执行 + 合并门禁（复用 LHA 契约锁）。
+- **P3 监控闭环接入**：把 `monitoring` 事故/指标自动送入 `EvolutionEngine::propose_from_run`，
+  形成「监控 → 提案 → 沙箱 → 批准 → 落地 → 监控复验」的自维持循环。
+- **P3 评测语料**：沉淀回归语料与黄金集，作为沙箱验证与晋级门禁的一部分。

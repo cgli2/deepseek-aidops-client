@@ -67,6 +67,37 @@ scripts\build.bat check -p harness-bin
 scripts\build.bat package
 ```
 
+## ADE 多 Agent 工作台（人类只管头尾）
+
+- **头**：需求规划澄清、五维度专业评审、用户经验技能绑定（基线模板
+  `harness/extensions/skill-packs/ade-delivery-experience/SKILL.md`）。
+- **中**：统一接入 Codex / Claude Code / Qoder / WorkBuddy / OpenCode（ACP 协议优先、
+  握手失败自动降级受监督 CLI 子进程），按任务 DAG 派发，共享上下文 `context.md`，
+  全过程留痕 `trace.jsonl` 与提示词快照。
+- **尾**：交付收敛为最小审查单元（文件改动 / 验收核对 / 风险 / 摘要），人工通过或驳回，
+  驳回自动生成返工任务重新执行。
+- **自我迭代**：真实运行证据 → 改进提案 → 隔离沙箱验证 → 人工批准 → 应用（自动备份）→
+  可回滚；支持针对 `deepseek-aidops-stable` 自身的递归改进，驳回经验可固化为经验模板自动复用。
+
+```bash
+# 探测本机可用的外部 Agent 与配置目录
+aidops-desktop ade agents --json
+
+# 创建需求 → 头部澄清/评审/技能 → 委派外部 Agent → 生成验收单元
+aidops-desktop ade start "## 目标\n...\n## 验收标准\n- ...\n## 约束\n- ..." --auto-answer
+
+# 查看并验收最小审查单元
+aidops-desktop ade runs
+aidops-desktop ade show <run_id>
+aidops-desktop ade review <run_id> <unit_id> approve "ok"
+
+# 自我进化：提案 → 沙箱验证 → 人工批准 → 应用 / 回滚
+aidops-desktop ade evolve list
+```
+
+桌面端侧栏「ADE 工作台」提供同等入口。外部 Agent 可通过 `.harness/agents.json` 覆盖命令、
+参数、角色与启用状态；详情见 `docs/ADE_MULTI_AGENT_EVOLUTION_PLAN.md`。
+
 ## 长任务编排
 
 长任务控制面状态保存于 `<工作区>/.harness/long-horizon/`，可从 CLI 操作：

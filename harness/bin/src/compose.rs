@@ -77,13 +77,17 @@ impl Plugin for HarnessPlugin {
 
         // 沙箱按平台选择：Windows → JobObject（进程树回收），Linux → landlock+seccomp，
         // 其它平台回退 NullSandbox（原 §9 / §16）。
-        // 工作区根优先恢复用户上次在侧栏选中的项目（目录仍存在时），否则回退启动默认。
+        // 工作区根：显式 HARNESS_WORKSPACE 最高优先（CLI/自动化隔离），否则恢复用户上次侧栏选中的项目。
         let cwd_default = workspace_root();
-        let cwd = self
-            .settings
-            .get("workspace.root")
+        let cwd = std::env::var_os("HARNESS_WORKSPACE")
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
+            .or_else(|| {
+                self.settings
+                    .get("workspace.root")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir())
+            })
             .unwrap_or(cwd_default);
         let sandbox: Arc<dyn Sandbox> = platform_sandbox(&cwd);
         regs.push(ctx.provide(sandbox.clone()));
@@ -102,6 +106,11 @@ impl Plugin for HarnessPlugin {
         // 与 ACP 共用该服务；工作区切换后会自动选择对应的独立 WAL/Vault。
         let long_horizon = Arc::new(LongHorizonManager::from_env());
         regs.push(ctx.provide(long_horizon.clone()));
+        // ADE 外部 Agent 运行时注册表：探测本机 Codex / Claude Code / Qoder / WorkBuddy / OpenCode，
+        // 协议优先 ACP、失败降级受监督 CLI；Consumer 只依赖 AgentRuntimeSet 能力接缝。
+        let agent_runtimes: Arc<dyn harness_capability::agent_runtime::AgentRuntimeSet> =
+            harness_provider_external_agent::ExternalAgentProvider::discover(&cwd);
+        regs.push(ctx.provide(agent_runtimes.clone()));
         let shell: Arc<dyn Shell> = LocalBash::with_workspace(sandbox.clone(), workspace.clone());
         regs.push(ctx.provide(shell.clone()));
         let fs: Arc<dyn Fs> = LocalFs::with_workspace(workspace.clone());
@@ -327,6 +336,7 @@ impl Plugin for HarnessPlugin {
             code.clone(),
             wasm_plugins,
             long_horizon,
+            agent_runtimes,
         );
         regs.push(ctx.provide(ui.clone()));
 
@@ -433,6 +443,7 @@ fn make_ui(
     code: Arc<dyn CodeGraph>,
     wasm_plugins: Arc<WasmPluginRuntime>,
     long_horizon: Arc<LongHorizonManager>,
+    agent_runtimes: Arc<dyn harness_capability::agent_runtime::AgentRuntimeSet>,
 ) -> Arc<dyn Ui> {
     #[cfg(feature = "tui")]
     if profile == Profile::Tui {
@@ -470,6 +481,7 @@ fn make_ui(
             fs.clone(),
             git.clone(),
             long_horizon,
+            agent_runtimes,
         ));
     }
     Arc::new(ConsoleUi)

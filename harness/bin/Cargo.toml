@@ -17,6 +17,7 @@ harness-tool = { path = "../harness-tool" }
 harness-session = { path = "../harness-session" }
 harness-capability = { path = "../harness-capability" }
 harness-provider-local = { path = "../harness-provider-local" }
+harness-provider-external-agent = { path = "../harness-provider-external-agent" }
 harness-provider-sandbox = { path = "../harness-provider-sandbox" }
 harness-provider-wasm = { path = "../harness-provider-wasm" }
 harness-provider-memory = { path = "../harness-provider-memory" }
@@ -30,6 +31,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
+serde = { workspace = true }
 
 [features]
 default = ["deepseek", "gui", "wasm-tools"]

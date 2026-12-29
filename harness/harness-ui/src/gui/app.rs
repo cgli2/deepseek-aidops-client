@@ -129,6 +129,8 @@ impl eframe::App for AppState {
                 self.renaming = None;
             } else if self.lha_open {
                 self.lha_open = false;
+            } else if self.ade_open {
+                self.ade_open = false;
             } else if self.preview_open {
                 self.preview_open = false;
                 self.preview_animating = true;
@@ -253,6 +255,7 @@ impl eframe::App for AppState {
 
         settings_view::show(self, ctx, pal);
         long_horizon_panel::show(self, ctx, pal);
+        ade_panel::show(self, ctx, pal);
 
         // ── 会话重命名弹窗 ───────────────────────────────────────
         if let Some(file) = self.renaming.clone() {

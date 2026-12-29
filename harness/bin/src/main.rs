@@ -7,6 +7,7 @@
 // 默认启用了 gui 特性的 Windows 构建编译为 GUI 子系统：双击 exe 不再带出 CMD 黑窗。
 #![cfg_attr(all(windows, feature = "gui"), windows_subsystem = "windows")]
 
+mod ade_cli;
 mod compose;
 
 use std::io::IsTerminal;
@@ -33,8 +34,10 @@ async fn main() -> harness_core::error::Result<()> {
 
     let args: Vec<String> = std::env::args().collect();
     let lha_requested = matches!(args.get(1).map(String::as_str), Some("lh" | "long-horizon"));
-    attach_parent_console_for_cli(lha_requested);
+    let ade_requested = matches!(args.get(1).map(String::as_str), Some("ade"));
+    attach_parent_console_for_cli(lha_requested || ade_requested);
     let lha_command = parse_lha_command(&args).map_err(harness_core::error::Error::Runtime)?;
+    let ade_command = ade_cli::parse(&args).map_err(harness_core::error::Error::Runtime)?;
 
     // 先加载配置（含 [ui].profile 与 [llm] key），再推导运行 Profile。
     let mut config = Config::load()?;
@@ -57,7 +60,7 @@ async fn main() -> harness_core::error::Result<()> {
     // 并发读取竞态）。compose 阶段会直接从同一个 SettingsDb 读取 workspace.root，
     // 显式 HARNESS_WORKSPACE 仍由 workspace_root() 保持最高优先级。
     // `lh` 是显式终端命令，即使发布包默认 GUI 也不能释放控制台。
-    let profile = if lha_command.is_some() {
+    let profile = if lha_command.is_some() || ade_command.is_some() {
         Profile::Headless
     } else {
         parse_profile(&config)
@@ -143,6 +146,10 @@ async fn main() -> harness_core::error::Result<()> {
 
     if let Some(command) = lha_command {
         return run_lha_command(&ctx, command).await;
+    }
+
+    if let Some(command) = ade_command {
+        return ade_cli::run(&ctx, command).await;
     }
 
     // UI 事件循环。GUI（egui/winit）要求事件循环必须在主线程创建，因此 GUI 直接在主线程

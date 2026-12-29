@@ -1,0 +1,263 @@
+//! 内置外部 Agent 预设与工作区覆盖配置。
+//!
+//! 预设只描述「如何启动一个本机已安装的 Agent CLI」以及原生配置目录；
+//! 登录态、模型、凭据完全复用各 Agent 自己的原生配置，不复制、不代管。
+
+use std::path::{Path, PathBuf};
+
+use harness_capability::agent_runtime::{AgentProtocol, AgentRole, AgentRuntimeKind};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDelivery {
+    /// 通过 stdin 写入完整任务文本后关闭输入。
+    Stdin,
+    /// 追加为命令行最后一个位置参数。
+    ArgLast,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub prompt_delivery: PromptDelivery,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPreset {
+    pub id: String,
+    pub display_name: String,
+    pub kind: AgentRuntimeKind,
+    pub roles: Vec<AgentRole>,
+    /// 优先尝试的协议（ACP 失败自动降级到 CLI）。
+    pub preferred_protocol: AgentProtocol,
+    pub acp: Option<CommandSpec>,
+    pub cli: CommandSpec,
+    /// 原生配置目录（相对用户主目录）。
+    pub config_dir: Option<String>,
+    pub env_override: String,
+    pub detail: String,
+}
+
+/// 工作区 / 用户配置覆盖项（`.harness/agents.json` 或 `~/.harness/agents.json`）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentOverride {
+    pub id: String,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+    #[serde(default)]
+    pub prompt_delivery: Option<PromptDelivery>,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub roles: Option<Vec<AgentRole>>,
+    #[serde(default)]
+    pub kind: Option<AgentRuntimeKind>,
+    /// 追加的自定义 Agent（id 不在内置预设中时生效）。
+    #[serde(default)]
+    pub protocol: Option<AgentProtocol>,
+}
+
+pub fn builtin_presets() -> Vec<AgentPreset> {
+    let stream_json_cli = |program: &str, permission_mode: &str| CommandSpec {
+        program: program.into(),
+        args: vec![
+            "-p".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+            "--verbose".into(),
+            "--permission-mode".into(),
+            permission_mode.into(),
+        ],
+        prompt_delivery: PromptDelivery::Stdin,
+    };
+    vec![
+        AgentPreset {
+            id: "codex".into(),
+            display_name: "Codex CLI".into(),
+            kind: AgentRuntimeKind::Codex,
+            roles: vec![
+                AgentRole::Planning,
+                AgentRole::Coding,
+                AgentRole::Testing,
+                AgentRole::Review,
+                AgentRole::Integration,
+            ],
+            preferred_protocol: AgentProtocol::Cli,
+            acp: None,
+            cli: CommandSpec {
+                program: "codex".into(),
+                args: vec![
+                    "exec".into(),
+                    "--json".into(),
+                    "--skip-git-repo-check".into(),
+                    "-".into(),
+                ],
+                prompt_delivery: PromptDelivery::Stdin,
+            },
+            config_dir: Some(".codex".into()),
+            env_override: "HARNESS_AGENT_CODEX_CMD".into(),
+            detail: "codex exec --json，复用 ~/.codex 登录态与模型配置".into(),
+        },
+        AgentPreset {
+            id: "claude-code".into(),
+            display_name: "Claude Code".into(),
+            kind: AgentRuntimeKind::ClaudeCode,
+            roles: vec![
+                AgentRole::Planning,
+                AgentRole::Coding,
+                AgentRole::Testing,
+                AgentRole::Review,
+                AgentRole::Integration,
+            ],
+            preferred_protocol: AgentProtocol::Cli,
+            acp: None,
+            cli: stream_json_cli("claude", "acceptEdits"),
+            config_dir: Some(".claude".into()),
+            env_override: "HARNESS_AGENT_CLAUDE_CMD".into(),
+            detail: "claude -p --output-format stream-json，复用 ~/.claude 配置".into(),
+        },
+        AgentPreset {
+            id: "qoder".into(),
+            display_name: "Qoder CLI".into(),
+            kind: AgentRuntimeKind::Qoder,
+            roles: vec![
+                AgentRole::Planning,
+                AgentRole::Coding,
+                AgentRole::Testing,
+                AgentRole::Review,
+                AgentRole::Integration,
+            ],
+            preferred_protocol: AgentProtocol::Cli,
+            acp: None,
+            cli: stream_json_cli("qoder", "accept_edits"),
+            config_dir: Some(".qoder".into()),
+            env_override: "HARNESS_AGENT_QODER_CMD".into(),
+            detail: "qoder -p --output-format stream-json，复用 ~/.qoder 配置与会话".into(),
+        },
+        AgentPreset {
+            id: "workbuddy".into(),
+            display_name: "WorkBuddy".into(),
+            kind: AgentRuntimeKind::WorkBuddy,
+            roles: vec![AgentRole::Coding, AgentRole::Testing, AgentRole::Integration],
+            preferred_protocol: AgentProtocol::Cli,
+            acp: None,
+            cli: stream_json_cli("workbuddy", "accept_edits"),
+            config_dir: Some(".workbuddy".into()),
+            env_override: "HARNESS_AGENT_WORKBUDDY_CMD".into(),
+            detail: "可通过 HARNESS_AGENT_WORKBUDDY_CMD 或 .harness/agents.json 指定实际命令".into(),
+        },
+        AgentPreset {
+            id: "opencode".into(),
+            display_name: "OpenCode".into(),
+            kind: AgentRuntimeKind::OpenCode,
+            roles: vec![
+                AgentRole::Planning,
+                AgentRole::Coding,
+                AgentRole::Testing,
+                AgentRole::Review,
+                AgentRole::Integration,
+            ],
+            preferred_protocol: AgentProtocol::Acp,
+            acp: Some(CommandSpec {
+                program: "opencode".into(),
+                args: vec!["acp".into()],
+                prompt_delivery: PromptDelivery::Stdin,
+            }),
+            cli: CommandSpec {
+                program: "opencode".into(),
+                args: vec!["run".into(), "--format".into(), "json".into()],
+                prompt_delivery: PromptDelivery::ArgLast,
+            },
+            config_dir: Some(".config/opencode".into()),
+            env_override: "HARNESS_AGENT_OPENCODE_CMD".into(),
+            detail: "优先 ACP（opencode acp），握手失败自动降级 opencode run --format json".into(),
+        },
+    ]
+}
+
+/// 读取覆盖配置：用户级 `~/.harness/agents.json` 后叠加工作区级 `.harness/agents.json`。
+pub fn load_overrides(workspace: &Path, home: Option<&Path>) -> Vec<AgentOverride> {
+    let mut out = Vec::new();
+    if let Some(home) = home {
+        out.extend(read_overrides(&home.join(".harness").join("agents.json")));
+    }
+    out.extend(read_overrides(
+        &workspace.join(".harness").join("agents.json"),
+    ));
+    if let Ok(path) = std::env::var("HARNESS_AGENTS_CONFIG") {
+        out.extend(read_overrides(Path::new(&path)));
+    }
+    out
+}
+
+fn read_overrides(path: &Path) -> Vec<AgentOverride> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    match value {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<AgentOverride>(v).ok())
+            .collect(),
+        serde_json::Value::Object(map) => map
+            .get("agents")
+            .and_then(|v| serde_json::from_value::<Vec<AgentOverride>>(v.clone()).ok())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn config_dir_path(home: Option<&Path>, relative: &str) -> Option<PathBuf> {
+    home.map(|h| h.join(relative))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_presets_cover_required_agents() {
+        let ids: Vec<_> = builtin_presets().into_iter().map(|p| p.id).collect();
+        for required in ["codex", "claude-code", "qoder", "workbuddy", "opencode"] {
+            assert!(ids.iter().any(|id| id == required), "missing {required}");
+        }
+    }
+
+    #[test]
+    fn opencode_prefers_acp_with_cli_fallback() {
+        let preset = builtin_presets()
+            .into_iter()
+            .find(|p| p.id == "opencode")
+            .unwrap();
+        assert_eq!(preset.preferred_protocol, AgentProtocol::Acp);
+        assert!(preset.acp.is_some());
+        assert_eq!(preset.cli.prompt_delivery, PromptDelivery::ArgLast);
+    }
+
+    #[test]
+    fn overrides_parse_from_workspace_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness_dir = dir.path().join(".harness");
+        std::fs::create_dir_all(&harness_dir).unwrap();
+        std::fs::write(
+            harness_dir.join("agents.json"),
+            r#"[{"id":"workbuddy","command":"C:/wb/cli.exe","enabled":true}]"#,
+        )
+        .unwrap();
+        let overrides = load_overrides(dir.path(), None);
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].command.as_deref(), Some("C:/wb/cli.exe"));
+    }
+}

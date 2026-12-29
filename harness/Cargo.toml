@@ -6,6 +6,7 @@ members = [
   "harness-observer",
   "harness-capability",
   "harness-provider-local",
+  "harness-provider-external-agent",
   "harness-provider-sandbox",
   "harness-provider-wasm",
   "harness-provider-memory",

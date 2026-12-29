@@ -1,5 +1,6 @@
 //! harness-runtime：tokio 编排 + Agent 循环 + 工具管线 + 多任务调度（原 §5.6 / §7）。
 
+pub mod ade;
 pub mod agent_loop;
 pub mod builtin_profile;
 pub mod case_file;

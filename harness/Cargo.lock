@@ -1762,6 +1762,7 @@ dependencies = [
  "harness-core",
  "harness-llm",
  "harness-provider-aidops",
+ "harness-provider-external-agent",
  "harness-provider-git",
  "harness-provider-hook",
  "harness-provider-local",
@@ -1773,6 +1774,7 @@ dependencies = [
  "harness-session",
  "harness-tool",
  "harness-ui",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -1844,6 +1846,20 @@ dependencies = [
  "serde_json",
  "tokio",
  "ureq",
+]
+
+[[package]]
+name = "harness-provider-external-agent"
+version = "0.3.0"
+dependencies = [
+ "async-trait",
+ "harness-capability",
+ "harness-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -1941,6 +1957,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",

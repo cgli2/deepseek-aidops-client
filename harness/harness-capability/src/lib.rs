@@ -10,6 +10,8 @@
 //! 所有 Definition trait 均带 `Any` 超 trait，使 `Arc<dyn Shell>` 等 trait 对象满足
 //! `harness_core::Service`，可作为服务注册进 `AppContext`。
 
+/// 外部 Agent 运行时接缝（ADE 多 Agent 协作）：只声明契约，不绑定具体产品。
+pub mod agent_runtime;
 pub mod assets;
 pub mod compaction;
 /// 会话蒸馏器（Phase 2）：SessionEvent 流 → L1 会话摘要 / 候选事实队列 / 每日开发日志。

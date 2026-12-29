@@ -1,0 +1,756 @@
+//! `aidops-desktop ade ...` 命令行入口：无 GUI 也能完成头（澄清/评审/技能）、
+//! 中（派发外部 Agent）、尾（最小审查单元验收）与自我进化提案全流程。
+
+use harness_capability::agent_runtime::AgentRuntimeSet;
+use harness_core::error::{Error, Result};
+use harness_runtime::ade::{
+    AdeOrchestrator, AdeStore, EvolutionEngine, EvolutionPatchFile, EvolutionRisk, EvolutionTarget,
+    ReviewDecision, RunStatus, TaskState,
+};
+use serde::Serialize;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdeCommand {
+    Agents {
+        json: bool,
+    },
+    Start {
+        raw: String,
+        auto_answer: bool,
+        json: bool,
+    },
+    Runs {
+        json: bool,
+    },
+    Show {
+        run_id: String,
+    },
+    Answer {
+        run_id: String,
+        defaults: bool,
+        pairs: Vec<String>,
+    },
+    Review {
+        run_id: String,
+        unit_id: String,
+        approve: bool,
+        note: String,
+    },
+    Rework {
+        run_id: String,
+        note: String,
+    },
+    Evolve {
+        sub: EvolveCommand,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvolveCommand {
+    List {
+        json: bool,
+    },
+    Propose {
+        title: String,
+        rationale: String,
+        target: EvolutionTarget,
+        risk: EvolutionRisk,
+        self_target: bool,
+        patch: Option<(String, String)>,
+    },
+    FromRun {
+        run_id: String,
+    },
+    Validate {
+        proposal_id: String,
+        commands: Vec<String>,
+    },
+    Approve {
+        proposal_id: String,
+        note: String,
+    },
+    Reject {
+        proposal_id: String,
+        reason: String,
+    },
+    Apply {
+        proposal_id: String,
+    },
+    Rollback {
+        proposal_id: String,
+    },
+}
+
+pub fn parse(args: &[String]) -> std::result::Result<Option<AdeCommand>, String> {
+    if !matches!(args.get(1).map(String::as_str), Some("ade")) {
+        return Ok(None);
+    }
+    let usage = "用法:\n\
+      aidops-desktop ade agents [--json]\n\
+      aidops-desktop ade start <需求文本...> [--auto-answer] [--json]\n\
+      aidops-desktop ade runs [--json]\n\
+      aidops-desktop ade show <run_id>\n\
+      aidops-desktop ade answer <run_id> --defaults | <qid=answer...>\n\
+      aidops-desktop ade review <run_id> <unit_id> <approve|reject> [备注...]\n\
+      aidops-desktop ade rework <run_id> [说明...]\n\
+      aidops-desktop ade evolve <list|propose|from-run|validate|approve|reject|apply|rollback> ...";
+    let rest: Vec<String> = args.iter().skip(2).cloned().collect();
+    let Some(cmd) = rest.first().map(String::as_str) else {
+        return Err(usage.to_string());
+    };
+    let tail: Vec<String> = rest.iter().skip(1).cloned().collect();
+    // 长命令里 `--` 之后的内容一律视为正文，避免需求文本被误当 flag。
+    let split_flags = |tokens: &[String]| -> (Vec<String>, Vec<String>, Option<Vec<String>>) {
+        let mut flags = Vec::new();
+        let mut positionals = Vec::new();
+        let mut after_dashdash = None;
+        let mut iter = tokens.iter();
+        while let Some(token) = iter.next() {
+            if let Some(text) = token.strip_prefix("--ctx=") {
+                flags.push(format!("--ctx={text}"));
+            } else if token == "--" {
+                after_dashdash = Some(iter.cloned().collect::<Vec<String>>());
+                break;
+            } else if token.starts_with("--") {
+                flags.push(token.clone());
+            } else {
+                positionals.push(token.clone());
+            }
+        }
+        (flags, positionals, after_dashdash)
+    };
+    let has = |flags: &[String], name: &str| flags.iter().any(|f| f == name);
+    match cmd {
+        "agents" => Ok(Some(AdeCommand::Agents {
+            json: has(&tail, "--json"),
+        })),
+        "start" => {
+            let (flags, mut positionals, after) = split_flags(&tail);
+            if let Some(rest) = after {
+                positionals.extend(rest);
+            }
+            let raw = positionals.join(" ");
+            if raw.trim().is_empty() {
+                return Err("start 需要需求文本".into());
+            }
+            Ok(Some(AdeCommand::Start {
+                raw,
+                auto_answer: has(&flags, "--auto-answer"),
+                json: has(&flags, "--json"),
+            }))
+        }
+        "runs" => Ok(Some(AdeCommand::Runs {
+            json: has(&tail, "--json"),
+        })),
+        "show" => {
+            let run_id = tail.first().cloned().ok_or("show 需要 run_id")?;
+            Ok(Some(AdeCommand::Show { run_id }))
+        }
+        "answer" => {
+            let run_id = tail.first().cloned().ok_or("answer 需要 run_id")?;
+            let defaults = tail.iter().any(|t| t == "--defaults");
+            let pairs = tail
+                .iter()
+                .skip(1)
+                .filter(|t| !t.starts_with("--"))
+                .cloned()
+                .collect();
+            Ok(Some(AdeCommand::Answer {
+                run_id,
+                defaults,
+                pairs,
+            }))
+        }
+        "review" => {
+            if tail.len() < 3 {
+                return Err("review 用法: <run_id> <unit_id> <approve|reject> [备注...]".into());
+            }
+            let approve = match tail[2].as_str() {
+                "approve" | "通过" | "ok" => true,
+                "reject" | "驳回" => false,
+                other => return Err(format!("未知审查动作: {other}")),
+            };
+            Ok(Some(AdeCommand::Review {
+                run_id: tail[0].clone(),
+                unit_id: tail[1].clone(),
+                approve,
+                note: tail[3..].join(" "),
+            }))
+        }
+        "rework" => {
+            let run_id = tail.first().cloned().ok_or("rework 需要 run_id")?;
+            Ok(Some(AdeCommand::Rework {
+                run_id,
+                note: tail.iter().skip(1).cloned().collect::<Vec<_>>().join(" "),
+            }))
+        }
+        "evolve" => parse_evolve(&tail).map(Some),
+        other => Err(format!("未知 ade 子命令: {other}\n{usage}")),
+    }
+}
+
+fn parse_evolve(tokens: &[String]) -> std::result::Result<AdeCommand, String> {
+    let Some(sub) = tokens.first().map(String::as_str) else {
+        return Err("evolve 需要子命令: list|propose|from-run|validate|approve|reject|apply|rollback".into());
+    };
+    let tail: Vec<String> = tokens.iter().skip(1).cloned().collect();
+    let sub_cmd = match sub {
+        "list" => EvolveCommand::List {
+            json: tail.iter().any(|t| t == "--json"),
+        },
+        "propose" => {
+            let mut title_parts = Vec::new();
+            let mut rationale = String::new();
+            let mut target = EvolutionTarget::Code;
+            let mut risk = EvolutionRisk::Medium;
+            let mut self_target = false;
+            let mut patch = None;
+            let mut idx = 0;
+            while idx < tail.len() {
+                let token = &tail[idx];
+                if token == "--target" {
+                    idx += 1;
+                    target = match tail.get(idx).map(String::as_str).unwrap_or("code") {
+                        "skill" => EvolutionTarget::Skill,
+                        "config" => EvolutionTarget::Config,
+                        "prompt" => EvolutionTarget::Prompt,
+                        _ => EvolutionTarget::Code,
+                    };
+                } else if let Some(v) = token.strip_prefix("--target=") {
+                    target = match v {
+                        "skill" => EvolutionTarget::Skill,
+                        "config" => EvolutionTarget::Config,
+                        "prompt" => EvolutionTarget::Prompt,
+                        _ => EvolutionTarget::Code,
+                    };
+                } else if token == "--risk" {
+                    idx += 1;
+                    risk = match tail.get(idx).map(String::as_str).unwrap_or("medium") {
+                        "low" => EvolutionRisk::Low,
+                        "high" => EvolutionRisk::High,
+                        _ => EvolutionRisk::Medium,
+                    };
+                } else if token == "--rationale" {
+                    idx += 1;
+                    rationale = tail.get(idx).cloned().unwrap_or_default();
+                } else if let Some(v) = token.strip_prefix("--rationale=") {
+                    rationale = v.to_string();
+                } else if token == "--self" {
+                    self_target = true;
+                } else if token == "--patch-file" {
+                    // 从磁盘读取补丁内容：参数为「工作区相对路径」，内容取文件当前内容。
+                    idx += 1;
+                    if let Some(path) = tail.get(idx) {
+                        patch = Some((path.clone(), String::new()));
+                    }
+                } else if !token.starts_with("--") {
+                    title_parts.push(token.clone());
+                }
+                idx += 1;
+            }
+            let title = title_parts.join(" ");
+            if title.trim().is_empty() {
+                return Err("propose 需要提案标题".into());
+            }
+            EvolveCommand::Propose {
+                title,
+                rationale,
+                target,
+                risk,
+                self_target,
+                patch,
+            }
+        }
+        "from-run" => EvolveCommand::FromRun {
+            run_id: tail.first().cloned().ok_or("from-run 需要 run_id")?,
+        },
+        "validate" => {
+            let proposal_id = tail.first().cloned().ok_or("validate 需要 proposal_id")?;
+            let mut commands = Vec::new();
+            let mut idx = 1;
+            while idx < tail.len() {
+                if tail[idx] == "--cmd" {
+                    idx += 1;
+                    if let Some(cmd) = tail.get(idx) {
+                        commands.push(cmd.clone());
+                    }
+                } else if let Some(cmd) = tail[idx].strip_prefix("--cmd=") {
+                    commands.push(cmd.to_string());
+                }
+                idx += 1;
+            }
+            EvolveCommand::Validate {
+                proposal_id,
+                commands,
+            }
+        }
+        "approve" => {
+            let proposal_id = tail.first().cloned().ok_or("approve 需要 proposal_id")?;
+            let mut note = String::new();
+            let mut idx = 1;
+            while idx < tail.len() {
+                if tail[idx] == "--note" {
+                    idx += 1;
+                    note = tail.get(idx).cloned().unwrap_or_default();
+                } else if let Some(v) = tail[idx].strip_prefix("--note=") {
+                    note = v.to_string();
+                }
+                idx += 1;
+            }
+            EvolveCommand::Approve { proposal_id, note }
+        }
+        "reject" => {
+            let proposal_id = tail.first().cloned().ok_or("reject 需要 proposal_id")?;
+            EvolveCommand::Reject {
+                proposal_id,
+                reason: tail.iter().skip(1).cloned().collect::<Vec<_>>().join(" "),
+            }
+        }
+        "apply" => EvolveCommand::Apply {
+            proposal_id: tail.first().cloned().ok_or("apply 需要 proposal_id")?,
+        },
+        "rollback" => EvolveCommand::Rollback {
+            proposal_id: tail.first().cloned().ok_or("rollback 需要 proposal_id")?,
+        },
+        other => return Err(format!("未知 evolve 子命令: {other}")),
+    };
+    Ok(AdeCommand::Evolve { sub: sub_cmd })
+}
+
+pub async fn run(ctx: &harness_core::AppContext, command: AdeCommand) -> Result<()> {
+    let workspace = ctx
+        .try_get::<harness_core::Workspace>()
+        .ok_or(Error::ServiceMissing("Workspace"))?
+        .root()
+        .to_path_buf();
+    let runtimes = ctx
+        .try_get::<dyn AgentRuntimeSet>()
+        .ok_or(Error::ServiceMissing("AgentRuntimeSet"))?;
+    let store = AdeStore::new(&workspace);
+    let orchestrator = AdeOrchestrator::new(workspace.clone(), runtimes);
+
+    match command {
+        AdeCommand::Agents { json } => {
+            let descriptors = orchestrator.runtimes().descriptors();
+            if json {
+                print_json(&descriptors)?;
+            } else {
+                for d in descriptors {
+                    println!(
+                        "{} [{}] {} 协议={} 版本={} 角色={} {}",
+                        d.id,
+                        if d.available { "可用" } else { "未发现" },
+                        d.display_name,
+                        d.protocol.label(),
+                        d.version.as_deref().unwrap_or("-"),
+                        d.roles
+                            .iter()
+                            .map(|r| r.label())
+                            .collect::<Vec<_>>()
+                            .join("/"),
+                        d.detail
+                    );
+                }
+            }
+        }
+        AdeCommand::Start {
+            raw,
+            auto_answer,
+            json,
+        } => {
+            let mut run = orchestrator.start(&raw, None).await?;
+            if run.status == RunStatus::NeedsClarification && auto_answer {
+                let answers: Vec<(String, String)> = run
+                    .requirement
+                    .clarifications
+                    .iter()
+                    .map(|q| {
+                        (
+                            q.id.clone(),
+                            q.options.first().cloned().unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                run = orchestrator
+                    .answer_clarifications(&run.run_id, &answers, None)
+                    .await?;
+            }
+            if json {
+                print_json(&run)?;
+            } else {
+                print_run_summary(&run);
+            }
+        }
+        AdeCommand::Runs { json } => {
+            let runs = store.list_runs();
+            if json {
+                print_json(&runs)?;
+            } else if runs.is_empty() {
+                println!("暂无 ADE 运行记录");
+            } else {
+                for run in runs {
+                    println!(
+                        "{} [{}] {} 任务={}/{} 单元={}",
+                        run.run_id,
+                        run.status.label(),
+                        run.title,
+                        run.work_order
+                            .tasks
+                            .iter()
+                            .filter(|t| t.state == TaskState::Done)
+                            .count(),
+                        run.work_order.tasks.len(),
+                        run.delivery.as_ref().map(|d| d.units.len()).unwrap_or(0)
+                    );
+                }
+            }
+        }
+        AdeCommand::Show { run_id } => {
+            let run = store.load_run(&run_id)?;
+            print_json(&run)?;
+        }
+        AdeCommand::Answer {
+            run_id,
+            defaults,
+            pairs,
+        } => {
+            let run = store.load_run(&run_id)?;
+            let mut answers: Vec<(String, String)> = Vec::new();
+            if defaults {
+                for q in run.requirement.unanswered_questions() {
+                    answers.push((
+                        q.id.clone(),
+                        q.options.first().cloned().unwrap_or_default(),
+                    ));
+                }
+            } else {
+                for pair in &pairs {
+                    let Some((qid, answer)) = pair.split_once('=') else {
+                        return Err(Error::Runtime(format!(
+                            "澄清答案格式应为 qid=answer，收到: {pair}"
+                        )));
+                    };
+                    answers.push((qid.to_string(), answer.to_string()));
+                }
+            }
+            if answers.is_empty() {
+                return Err(Error::Runtime("没有可提交的澄清答案".into()));
+            }
+            let updated = orchestrator
+                .answer_clarifications(&run_id, &answers, None)
+                .await?;
+            print_run_summary(&updated);
+        }
+        AdeCommand::Review {
+            run_id,
+            unit_id,
+            approve,
+            note,
+        } => {
+            let decision = if approve {
+                ReviewDecision::Approved {
+                    note,
+                    decided_ms: harness_runtime::ade::now_ms(),
+                }
+            } else {
+                ReviewDecision::Rejected {
+                    reason: if note.trim().is_empty() {
+                        "审查驳回".into()
+                    } else {
+                        note
+                    },
+                    decided_ms: harness_runtime::ade::now_ms(),
+                }
+            };
+            let run = orchestrator.decide(&run_id, &unit_id, decision, None)?;
+            print_run_summary(&run);
+        }
+        AdeCommand::Rework { run_id, note } => {
+            let run = orchestrator.rework(&run_id, &note, None).await?;
+            print_run_summary(&run);
+        }
+        AdeCommand::Evolve { sub } => {
+            run_evolve(&workspace, &store, sub).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_evolve(workspace: &std::path::Path, store: &AdeStore, sub: EvolveCommand) -> Result<()> {
+    let engine = EvolutionEngine::new(workspace);
+    match sub {
+        EvolveCommand::List { json } => {
+            let proposals = engine.list();
+            if json {
+                print_json(&proposals)?;
+            } else if proposals.is_empty() {
+                println!("暂无演进提案");
+            } else {
+                for p in proposals {
+                    println!(
+                        "{} [{}] {} target={} risk={} self={} patches={}",
+                        p.id,
+                        p.stage.label(),
+                        p.title,
+                        p.target.label(),
+                        p.risk.label(),
+                        p.self_target,
+                        p.patches.len()
+                    );
+                }
+            }
+        }
+        EvolveCommand::Propose {
+            title,
+            rationale,
+            target,
+            risk,
+            self_target,
+            patch,
+        } => {
+            let patches = match patch {
+                Some((path, _)) => {
+                    let content = std::fs::read_to_string(workspace.join(&path)).unwrap_or_default();
+                    vec![EvolutionPatchFile { path, content }]
+                }
+                None => vec![],
+            };
+            let proposal = engine.propose(
+                &title,
+                if rationale.trim().is_empty() {
+                    &title
+                } else {
+                    &rationale
+                },
+                target,
+                risk,
+                vec![],
+                patches,
+                self_target,
+            )?;
+            print_json(&proposal)?;
+        }
+        EvolveCommand::FromRun { run_id } => {
+            let run = store.load_run(&run_id)?;
+            let created = engine.propose_from_run(&run)?;
+            if created.is_empty() {
+                println!("该运行没有新的可提炼提案");
+            } else {
+                print_json(&created)?;
+            }
+        }
+        EvolveCommand::Validate {
+            proposal_id,
+            commands,
+        } => {
+            let proposal = engine
+                .validate(&proposal_id, if commands.is_empty() { None } else { Some(&commands) })
+                .await?;
+            print_json(&proposal)?;
+        }
+        EvolveCommand::Approve { proposal_id, note } => {
+            let proposal = engine.approve(&proposal_id, "cli-operator", &note)?;
+            print_json(&proposal)?;
+        }
+        EvolveCommand::Reject { proposal_id, reason } => {
+            let proposal = engine.reject(&proposal_id, &reason)?;
+            print_json(&proposal)?;
+        }
+        EvolveCommand::Apply { proposal_id } => {
+            let proposal = engine.apply(&proposal_id)?;
+            print_json(&proposal)?;
+        }
+        EvolveCommand::Rollback { proposal_id } => {
+            let proposal = engine.rollback(&proposal_id)?;
+            print_json(&proposal)?;
+        }
+    }
+    Ok(())
+}
+
+fn print_json<T: Serialize>(value: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+fn print_run_summary(run: &harness_runtime::ade::AdeRun) {
+    println!(
+        "run {} · {} · {}",
+        run.run_id,
+        run.status.label(),
+        run.title
+    );
+    if !run.requirement.clarifications.is_empty() && !run.requirement.head_ready() {
+        println!("待澄清问题：");
+        for q in run.requirement.unanswered_questions() {
+            println!("- {}：{}", q.id, q.question);
+            println!("  可选：{}", q.options.join(" / "));
+        }
+    }
+    if !run.requirement.expert_reviews.is_empty() {
+        println!("专业评审：");
+        for review in &run.requirement.expert_reviews {
+            println!(
+                "- {} [{}] {}",
+                review.dimension,
+                review.verdict.label(),
+                review.note
+            );
+        }
+    }
+    if !run.work_order.tasks.is_empty() {
+        println!("任务：");
+        for task in &run.work_order.tasks {
+            println!(
+                "- {} {} · {} · {} · {}",
+                task.id,
+                task.title,
+                task.role.label(),
+                task.state.label(),
+                task.assignee.as_deref().unwrap_or("未分配")
+            );
+            if let Some(summary) = task.summary.as_deref().or(task.error.as_deref()) {
+                println!("  {}", summary.lines().next().unwrap_or(""));
+            }
+        }
+    }
+    if let Some(delivery) = &run.delivery {
+        println!("审查单元（{}）：", delivery.units.len());
+        for unit in &delivery.units {
+            let decision = match &unit.decision {
+                ReviewDecision::Pending => "待验收".to_string(),
+                ReviewDecision::Approved { .. } => "已通过".to_string(),
+                ReviewDecision::Rejected { reason, .. } => format!("已驳回：{reason}"),
+            };
+            println!(
+                "- {} [{}·风险{}·{}] {}",
+                unit.id,
+                unit.kind.label(),
+                unit.risk.label(),
+                decision,
+                unit.title
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        std::iter::once("aidops-desktop")
+            .chain(items.iter().copied())
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn parses_agents_and_start_with_flags() {
+        assert_eq!(
+            parse(&args(&["ade", "agents", "--json"])).unwrap(),
+            Some(AdeCommand::Agents { json: true })
+        );
+        let parsed = parse(&args(&[
+            "ade",
+            "start",
+            "## 目标",
+            "增加导出",
+            "--auto-answer",
+        ]))
+        .unwrap()
+        .unwrap();
+        match parsed {
+            AdeCommand::Start {
+                raw, auto_answer, ..
+            } => {
+                assert_eq!(raw, "## 目标 增加导出");
+                assert!(auto_answer);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_answer_review_rework() {
+        match parse(&args(&["ade", "answer", "run-1", "--defaults"]))
+            .unwrap()
+            .unwrap()
+        {
+            AdeCommand::Answer {
+                run_id, defaults, ..
+            } => {
+                assert_eq!(run_id, "run-1");
+                assert!(defaults);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse(&args(&["ade", "review", "run-1", "unit-001", "reject", "范围过大"]))
+            .unwrap()
+            .unwrap()
+        {
+            AdeCommand::Review {
+                approve,
+                note,
+                unit_id,
+                ..
+            } => {
+                assert!(!approve);
+                assert_eq!(note, "范围过大");
+                assert_eq!(unit_id, "unit-001");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(matches!(
+            parse(&args(&["ade", "rework", "run-1", "请缩小范围"]))
+                .unwrap()
+                .unwrap(),
+            AdeCommand::Rework { .. }
+        ));
+    }
+
+    #[test]
+    fn parses_evolve_lifecycle_commands() {
+        assert!(matches!(
+            parse(&args(&["ade", "evolve", "validate", "evo-1", "--cmd", "cargo test"]))
+                .unwrap()
+                .unwrap(),
+            AdeCommand::Evolve {
+                sub: EvolveCommand::Validate { .. }
+            }
+        ));
+        assert!(matches!(
+            parse(&args(&["ade", "evolve", "approve", "evo-1", "--note", "lgtm"]))
+                .unwrap()
+                .unwrap(),
+            AdeCommand::Evolve {
+                sub: EvolveCommand::Approve { .. }
+            }
+        ));
+        match parse(&args(&[
+            "ade", "evolve", "propose", "改进提示词", "--target", "prompt", "--self",
+        ]))
+        .unwrap()
+        .unwrap()
+        {
+            AdeCommand::Evolve {
+                sub: EvolveCommand::Propose {
+                    title,
+                    target,
+                    self_target,
+                    ..
+                },
+            } => {
+                assert_eq!(title, "改进提示词");
+                assert_eq!(target, EvolutionTarget::Prompt);
+                assert!(self_target);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_ade_command_returns_none() {
+        assert_eq!(parse(&args(&["lh", "status"])).unwrap(), None);
+    }
+}

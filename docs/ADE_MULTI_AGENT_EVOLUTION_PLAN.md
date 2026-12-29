@@ -168,6 +168,8 @@ Consumer（ADE 编排器 / UI / CLI）只依赖上述 trait，换 Provider 零�
   aidops-desktop ade review <run_id> <unit_id> <approve|reject> [备注...]
   aidops-desktop ade rework <run_id> [说明...]
   aidops-desktop ade evolve list | from-run <run_id> | propose ... | validate <id> [--cmd ...] | approve <id> | apply <id> | rollback <id> | ingest-monitoring [--json]
+  aidops-desktop ade eval list [--json]
+  aidops-desktop ade eval run [--json]
   ```
 - GUI：侧栏「ADE 工作台」四个页签：任务台（头）/ 执行与验收（中/尾）/ Agent 舰队 / 自我进化。
 
@@ -178,10 +180,45 @@ Consumer（ADE 编排器 / UI / CLI）只依赖上述 trait，换 Provider 零�
 - 会话续跑（ACP `session/load`、CLI `resume_args`，编排器重试/返工自动续跑同 Agent 会话）。
 - 权限策略透传（只读/工作区写入/完全访问 + 自动审批开关 + 工具白/黑名单；CLI 参数与 ACP 权限裁决）。
 
-## 10. 后续阶段（待迭代）
+## 10. P3 已完成项
 
-- **P3 上下文共享增强**：跨运行共享事实库与 MCP 资源；对超长上下文做摘要/引用而非全量重放。
-- **P3 审查单元增强**：按 diff hunk 生成更小粒度单元；前端可视化 diff；一键跳转执行痕迹。
-- **P3 并行写入隔离**：对独立写任务使用 git worktree 隔离执行 + 合并门禁（复用 LHA 契约锁）。
-- **P3 评测语料**：沉淀回归语料与黄金集，作为沙箱验证与晋级门禁的一部分。
-- **P3 监控复验闭环**：提案应用后自动追踪后续监控指标是否改善，形成「监控 → 提案 → 沙箱 → 批准 → 落地 → 复验」。
+### 10.1 并行写入隔离（git worktree）与合并门禁
+
+- 当一批就绪任务中存在多个任务且包含写角色（编码/集成）时，每个写任务在独立
+  `git worktree` + 分支（`ade/<run>/<task>`，位于 `.harness/ade/worktrees/`）中执行；
+  只读任务仍可直接并行。
+- 不满足隔离条件（工作区非 git 仓库根、存在已跟踪未提交改动、无法读取 HEAD、worktree 创建失败）
+  时自动回退串行执行并写入 trace（`parallel_write_fallback`），不中断任务。
+- 隔离任务完成后：捕获相对基线的完整补丁（`patches/<task>.patch`）并进入合并门禁：
+  1. 基线漂移检查（主工作区 HEAD 必须等于执行前基线）；
+  2. 写集冲突检查（多个并行任务修改同一路径直接拒绝）；
+  3. 补丁应用（任一失败则按逆序回滚已应用补丁）；
+  4. 合并门禁命令（`HARNESS_ADE_MERGE_GATE_CMD`，多条用 `;;` 分隔）；
+  5. 评测语料门禁（`.harness/eval/corpus.json`）。
+- 门禁通过：改动保留在主工作区、清理 worktree/分支、进入交付审查单元；
+  门禁失败：主工作区回滚到合并前状态，受影响任务标记失败并在交付包产生高风险单元，
+  隔离 worktree 保留便于排查；门禁报告写入 `run.json` 的 `merge_gate` 及 `trace.jsonl`。
+
+### 10.2 评测语料门禁
+
+- 语料文件：`<workspace>/.harness/eval/corpus.json`（可用 `HARNESS_EVAL_CORPUS` 覆盖），
+  模板见 `harness/extensions/eval/corpus-template.json`。
+  结构：`{ "version": 1, "cases": [{ "id", "title", "command", "expect_exit_code",
+  "timeout_secs", "enabled", "category", "tags" }] }`（也兼容裸数组）。
+- 执行与判定：启用用例在候选工作区顺序执行；默认要求通过率 100%；
+  `HARNESS_EVAL_MIN_PASS_RATE` 可下调阈值，`HARNESS_EVAL_GATE_REQUIRED=1` 要求至少一条启用用例
+  （防止空语料假通过）。
+- 接入点：
+  - 演进提案沙箱验证（`EvolutionEngine::validate`）：验证命令与语料同时作为通过条件，
+    结果写入 `SandboxReport.eval`；语料为空且要求非空时直接拒绝验证；
+  - 并行写入合并门禁（`run_merge_gate`）：应用补丁后执行语料，失败则回滚；
+  - CLI：`ade eval list [--json]`、`ade eval run [--json]`（门禁失败返回非零退出码）。
+- UI：演进提案卡片展示沙箱语料通过数；运行详情展示并行合并门禁结论与评测摘要，
+  「自我进化」页提供「运行评测语料」按钮。
+
+## 11. 后续阶段（待迭代）
+
+- **P3+ 上下文共享增强**：跨运行共享事实库与 MCP 资源；对超长上下文做摘要/引用而非全量重放。
+- **P3+ 审查单元增强**：按 diff hunk 生成更小粒度单元；前端可视化 diff；一键跳转执行痕迹。
+- **P3+ 监控复验闭环**：提案应用后自动追踪后续监控指标是否改善，形成「监控 → 提案 → 沙箱 → 批准 → 落地 → 复验」。
+- **P3+ 合并门禁增强**：基于 LHA AST 契约锁的跨语言公共签名兼容检查与并发写合并自动裁决。

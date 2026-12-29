@@ -576,6 +576,7 @@ mod tests {
             requirement: req,
             work_order: order,
             delivery: Some(pkg.clone()),
+            merge_gate: None,
         };
         let first = pkg.units[0].id.clone();
         assert!(decide_unit(

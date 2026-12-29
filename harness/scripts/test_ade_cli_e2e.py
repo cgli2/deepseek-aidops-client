@@ -128,6 +128,14 @@ def run(exe, workspace, args, expect_ok=True):
     env["HARNESS_WORKSPACE"] = str(workspace)
     env.setdefault("HARNESS_ADE_TASK_TIMEOUT_SECS", "30")
     env.setdefault("HARNESS_EVOLUTION_TIMEOUT_SECS", "30")
+    for key in (
+        "HARNESS_EVOLUTION_VERIFY_CMD",
+        "HARNESS_EVAL_GATE_REQUIRED",
+        "HARNESS_EVAL_MIN_PASS_RATE",
+        "HARNESS_EVAL_CORPUS",
+        "HARNESS_ADE_MERGE_GATE_CMD",
+    ):
+        env.pop(key, None)
     proc = subprocess.run(
         [str(exe), *args],
         cwd=str(workspace),
@@ -448,6 +456,70 @@ def main():
                 acp_log.unlink()
             if log_path.exists():
                 log_path.unlink()
+
+        # 11. 评测语料门禁：CLI eval list/run + 演进沙箱验证自动执行语料
+        eval_case = ws / "eval_case.py"
+        eval_case.write_text(
+            "import pathlib, sys\n"
+            "p = pathlib.Path('desired_note.txt')\n"
+            "sys.exit(0 if p.is_file() and p.read_text(encoding='utf-8').strip() == 'v2' else 1)\n",
+            encoding="utf-8",
+        )
+        fail_case = ws / "fail_case.py"
+        fail_case.write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+        corpus_path = ws / ".harness" / "eval" / "corpus.json"
+        corpus_path.parent.mkdir(parents=True, exist_ok=True)
+        passing_corpus = {
+            "version": 1,
+            "description": "e2e eval corpus",
+            "cases": [
+                {"id": "c1", "title": "desired note v2", "command": "python -I eval_case.py", "timeout_secs": 30, "enabled": True},
+                {"id": "c2", "title": "disabled sample", "command": "python -I fail_case.py", "enabled": False},
+            ],
+        }
+        corpus_path.write_text(json.dumps(passing_corpus, ensure_ascii=False), encoding="utf-8")
+        listed = run_json(exe, ws, ["ade", "eval", "list", "--json"])
+        assert len(listed["cases"]) == 2, listed
+        eval_report = run_json(exe, ws, ["ade", "eval", "run", "--json"])
+        assert eval_report["ok"] is True, eval_report
+        assert eval_report["passed"] == 1 and eval_report["total"] == 1 and eval_report["disabled"] == 1, eval_report
+
+        failing_corpus = {
+            "version": 1,
+            "description": "failing eval corpus",
+            "cases": [
+                {"id": "fail", "title": "always fail", "command": "python -I fail_case.py", "timeout_secs": 30, "enabled": True},
+            ],
+        }
+        corpus_path.write_text(json.dumps(failing_corpus, ensure_ascii=False), encoding="utf-8")
+        bad_run = run(exe, ws, ["ade", "eval", "run", "--json"], expect_ok=False)
+        assert bad_run.returncode != 0, bad_run.stdout
+        text = bad_run.stdout.strip()
+        start = min(i for i in (text.find("{"), text.find("[")) if i >= 0)
+        bad_report = json.loads(text[start:])
+        assert bad_report["ok"] is False and bad_report["failed"] == 1, bad_report
+
+        # 演进沙箱验证：不传 --cmd，自动执行评测语料并门禁
+        corpus_path.write_text(json.dumps(passing_corpus, ensure_ascii=False), encoding="utf-8")
+        eval_proposal = run_json(
+            exe, ws, ["ade", "evolve", "propose", "评测语料门禁验证", "--target", "config", "--patch-file", "eval_case.py"]
+        )
+        validated = run_json(exe, ws, ["ade", "evolve", "validate", eval_proposal["id"]])
+        assert validated["stage"] == "sandbox_verified", validated["stage"]
+        sandbox = validated["sandbox"]
+        assert sandbox["ok"] is True and sandbox["commands"] == [], sandbox
+        assert sandbox["eval"]["ok"] is True and sandbox["eval"]["passed"] == 1, sandbox["eval"]
+
+        # 语料失败 → 沙箱验证不通过（停留在 proposed）
+        corpus_path.write_text(json.dumps(failing_corpus, ensure_ascii=False), encoding="utf-8")
+        fail_proposal = run_json(
+            exe, ws, ["ade", "evolve", "propose", "评测语料失败验证", "--target", "config", "--patch-file", "eval_case.py"]
+        )
+        failed_validation = run_json(exe, ws, ["ade", "evolve", "validate", fail_proposal["id"]])
+        assert failed_validation["stage"] == "proposed", failed_validation["stage"]
+        fsandbox = failed_validation["sandbox"]
+        assert fsandbox["ok"] is False and fsandbox["eval"]["failed"] == 1, fsandbox
+        print("[e2e] eval corpus gate ok")
 
         print("[e2e] ALL PASSED")
     finally:

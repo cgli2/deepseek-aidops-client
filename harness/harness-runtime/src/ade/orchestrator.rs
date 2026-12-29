@@ -5,7 +5,8 @@
 //! - 写类任务（编码/集成）串行执行，避免并发写同一工作区；只读类任务（测试/评审/规划）允许并行；
 //! - 每次任务派发前后快照工作区变更指纹，确保审查单元对应真实改动。
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,7 +20,12 @@ use harness_core::error::{Error, Result};
 use serde_json::json;
 
 use super::delivery::{build_delivery, changed_between, decide_unit, snapshot_changes};
+use super::eval::EvalRunOptions;
 use super::head::{answer_clarification, create_requirement, re_evaluate};
+use super::isolation::{
+    capture_worktree_change, cleanup_worktree, create_worktree, head_commit, is_git_workspace,
+    run_merge_gate, tracked_clean, IsolatedWorktree, MergeGateReport, MergePatch,
+};
 use super::models::*;
 use super::store::AdeStore;
 
@@ -48,6 +54,10 @@ pub struct AdeOrchestrator {
     task_timeout_secs: u64,
     max_attempts: u32,
     default_permission: AgentPermissionPolicy,
+    /// 并行写入合并门禁命令（`HARNESS_ADE_MERGE_GATE_CMD`，多条用 `;;` 分隔）。
+    merge_gate_commands: Vec<String>,
+    /// 评测语料门禁选项（`HARNESS_EVAL_GATE_REQUIRED` / `HARNESS_EVAL_MIN_PASS_RATE`）。
+    eval_options: EvalRunOptions,
 }
 
 impl AdeOrchestrator {
@@ -67,12 +77,23 @@ impl AdeOrchestrator {
             .and_then(|value| AgentPermissionMode::parse(&value))
             .map(AgentPermissionPolicy::with_mode)
             .unwrap_or_default();
+        let merge_gate_commands = std::env::var("HARNESS_ADE_MERGE_GATE_CMD")
+            .ok()
+            .map(|raw| {
+                raw.split(";;")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             workspace: workspace.into(),
             runtimes,
             task_timeout_secs,
             max_attempts,
             default_permission,
+            merge_gate_commands,
+            eval_options: EvalRunOptions::from_env(),
         }
     }
 
@@ -125,6 +146,7 @@ impl AdeOrchestrator {
             requirement,
             work_order,
             delivery: None,
+            merge_gate: None,
         };
         store.save_run(&run)?;
         store.append_trace(&TraceRecord {
@@ -333,13 +355,114 @@ impl AdeOrchestrator {
             if ready.is_empty() {
                 break;
             }
-            // 写类任务串行执行；纯只读任务（测试/评审/规划）允许并行。
-            let parallel_ok = ready.len() > 1
-                && ready
-                    .iter()
-                    .all(|task| !matches!(task.role, AgentRole::Coding | AgentRole::Integration));
-            let results: Vec<TaskResult> = if parallel_ok {
-                // 并行任务共享同一上下文快照，结果按任务 id 顺序回收。
+            let has_write = ready.iter().any(|task| is_write_role(task.role));
+            let mut merge_gate_report: Option<MergeGateReport> = None;
+            let results: Vec<TaskResult> = if ready.len() > 1 && has_write {
+                // 并行写任务：独立 git worktree 隔离执行 + 合并门禁；不满足条件时安全回退串行。
+                let isolatable = is_git_workspace(&self.workspace)
+                    && tracked_clean(&self.workspace)
+                    && head_commit(&self.workspace).is_some();
+                if !isolatable {
+                    trace_event(
+                        &store,
+                        &seq,
+                        &trace_lock,
+                        &run_id,
+                        None,
+                        "parallel_write_fallback",
+                        json!({
+                            "reason": "工作区不是 git 仓库根，或存在已跟踪未提交改动/无法读取 HEAD",
+                            "tasks": ready.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+                        }),
+                    );
+                    self.run_batch_sequential(
+                        &run_id,
+                        &run.requirement,
+                        &run.work_order,
+                        &context,
+                        ready,
+                        &seq,
+                        &trace_lock,
+                        &sink,
+                    )
+                    .await
+                } else {
+                    let base_commit = head_commit(&self.workspace).unwrap_or_default();
+                    let mut worktrees: Vec<(String, IsolatedWorktree)> = Vec::new();
+                    let mut creation_error: Option<String> = None;
+                    for task in ready.iter().filter(|task| is_write_role(task.role)) {
+                        match create_worktree(&self.workspace, &run_id, &task.id) {
+                            Ok(worktree) => {
+                                trace_event(
+                                    &store,
+                                    &seq,
+                                    &trace_lock,
+                                    &run_id,
+                                    Some(task.id.clone()),
+                                    "worktree_created",
+                                    json!({
+                                        "path": worktree.path,
+                                        "branch": worktree.branch,
+                                        "base_commit": worktree.base_commit,
+                                    }),
+                                );
+                                worktrees.push((task.id.clone(), worktree));
+                            }
+                            Err(error) => {
+                                creation_error = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    match creation_error {
+                        Some(error) => {
+                            for (_, worktree) in &worktrees {
+                                cleanup_worktree(&self.workspace, worktree);
+                            }
+                            trace_event(
+                                &store,
+                                &seq,
+                                &trace_lock,
+                                &run_id,
+                                None,
+                                "parallel_write_fallback",
+                                json!({ "reason": format!("创建隔离 worktree 失败: {error}") }),
+                            );
+                            self.run_batch_sequential(
+                                &run_id,
+                                &run.requirement,
+                                &run.work_order,
+                                &context,
+                                ready,
+                                &seq,
+                                &trace_lock,
+                                &sink,
+                            )
+                            .await
+                        }
+                        None => {
+                            let (results, report) = self
+                                .run_isolated_batch(
+                                    &run_id,
+                                    &run.requirement,
+                                    &run.work_order,
+                                    &ready,
+                                    &worktrees,
+                                    &base_commit,
+                                    &context,
+                                    &store,
+                                    &seq,
+                                    &trace_lock,
+                                    &sink,
+                                )
+                                .await;
+                            merge_gate_report = report;
+                            results
+                        }
+                    }
+                }
+            } else if ready.len() > 1 {
+                // 纯只读任务（测试/评审/规划）并行，直接在主工作区执行。
                 let futures = ready.into_iter().map(|task| {
                     let harness = self;
                     let run_id = run_id.clone();
@@ -360,30 +483,29 @@ impl AdeOrchestrator {
                                 &seq,
                                 &trace_lock,
                                 &sink,
+                                &harness.workspace,
+                                None,
                             )
                             .await
                     }
                 });
                 join_all(futures).await
             } else {
-                let mut out = Vec::new();
-                for task in ready {
-                    out.push(
-                        self.run_single_task(
-                            &run_id,
-                            &run.requirement,
-                            &run.work_order,
-                            &context,
-                            &task,
-                            &seq,
-                            &trace_lock,
-                            &sink,
-                        )
-                        .await,
-                    );
-                }
-                out
+                self.run_batch_sequential(
+                    &run_id,
+                    &run.requirement,
+                    &run.work_order,
+                    &context,
+                    ready,
+                    &seq,
+                    &trace_lock,
+                    &sink,
+                )
+                .await
             };
+            if merge_gate_report.is_some() {
+                run.merge_gate = merge_gate_report;
+            }
 
             for result in results {
                 apply_task_result(run, &mut context, &result);
@@ -583,6 +705,204 @@ impl AdeOrchestrator {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn run_batch_sequential(
+        &self,
+        run_id: &str,
+        requirement: &Requirement,
+        work_order: &WorkOrder,
+        context: &ContextBundle,
+        ready: Vec<WorkTask>,
+        seq: &Arc<AtomicU64>,
+        trace_lock: &Arc<Mutex<()>>,
+        sink: &AdeEventSink,
+    ) -> Vec<TaskResult> {
+        let mut out = Vec::new();
+        for task in ready {
+            out.push(
+                self.run_single_task(
+                    run_id,
+                    requirement,
+                    work_order,
+                    context,
+                    &task,
+                    seq,
+                    trace_lock,
+                    sink,
+                    &self.workspace,
+                    None,
+                )
+                .await,
+            );
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_isolated_batch(
+        &self,
+        run_id: &str,
+        requirement: &Requirement,
+        work_order: &WorkOrder,
+        ready: &[WorkTask],
+        worktrees: &[(String, IsolatedWorktree)],
+        base_commit: &str,
+        context: &ContextBundle,
+        store: &AdeStore,
+        seq: &Arc<AtomicU64>,
+        trace_lock: &Arc<Mutex<()>>,
+        sink: &AdeEventSink,
+    ) -> (Vec<TaskResult>, Option<MergeGateReport>) {
+        let futures = ready.iter().cloned().map(|task| {
+            let harness = self;
+            let run_id = run_id.to_string();
+            let requirement = requirement.clone();
+            let order = work_order.clone();
+            let context = context.clone();
+            let seq = seq.clone();
+            let trace_lock = trace_lock.clone();
+            let sink = sink.clone();
+            let worktree = worktrees
+                .iter()
+                .find(|(task_id, _)| task_id == &task.id)
+                .map(|(_, worktree)| worktree.clone());
+            async move {
+                let execution_workspace = worktree
+                    .as_ref()
+                    .map(|worktree| PathBuf::from(&worktree.path))
+                    .unwrap_or_else(|| harness.workspace.clone());
+                harness
+                    .run_single_task(
+                        &run_id,
+                        &requirement,
+                        &order,
+                        &context,
+                        &task,
+                        &seq,
+                        &trace_lock,
+                        &sink,
+                        &execution_workspace,
+                        worktree.as_ref(),
+                    )
+                    .await
+            }
+        });
+        let mut results = join_all(futures).await;
+
+        let mut gate_patches: Vec<MergePatch> = Vec::new();
+        let mut pending_merge: Vec<(usize, IsolatedWorktree)> = Vec::new();
+        for (index, result) in results.iter_mut().enumerate() {
+            let Some((_, worktree)) = worktrees
+                .iter()
+                .find(|(task_id, _)| task_id == &result.task_id)
+            else {
+                continue;
+            };
+            if result.state != TaskState::Done {
+                cleanup_worktree(&self.workspace, worktree);
+                continue;
+            }
+            match capture_worktree_change(worktree) {
+                Ok(change) => {
+                    if let Some(patch) = change.patch {
+                        let patch_path = store
+                            .run_dir(run_id)
+                            .join("patches")
+                            .join(format!("{}.patch", result.task_id));
+                        let write_result = patch_path
+                            .parent()
+                            .map(|parent| fs::create_dir_all(parent).map_err(|e| e.to_string()))
+                            .unwrap_or(Ok(()))
+                            .and_then(|_| {
+                                fs::write(&patch_path, patch.as_bytes()).map_err(|e| e.to_string())
+                            });
+                        match write_result {
+                            Ok(()) => {
+                                result.changed_files = change.changed_files;
+                                gate_patches.push(MergePatch {
+                                    task_id: result.task_id.clone(),
+                                    patch_path,
+                                    changed_files: result.changed_files.clone(),
+                                });
+                                pending_merge.push((index, worktree.clone()));
+                            }
+                            Err(error) => {
+                                result.state = TaskState::Failed;
+                                result.error = Some(format!("保存隔离补丁失败: {error}"));
+                                result.changed_files.clear();
+                                cleanup_worktree(&self.workspace, worktree);
+                            }
+                        }
+                    } else if change.changed_files.is_empty() {
+                        result.changed_files.clear();
+                        cleanup_worktree(&self.workspace, worktree);
+                    } else {
+                        result.state = TaskState::Failed;
+                        result.error = Some("隔离执行产生了文件改动但无法生成合并补丁".into());
+                        result.changed_files.clear();
+                        cleanup_worktree(&self.workspace, worktree);
+                    }
+                }
+                Err(error) => {
+                    result.state = TaskState::Failed;
+                    result.error = Some(format!("捕获隔离改动失败: {error}"));
+                    result.changed_files.clear();
+                    cleanup_worktree(&self.workspace, worktree);
+                }
+            }
+        }
+        if gate_patches.is_empty() {
+            return (results, None);
+        }
+        let report = run_merge_gate(
+            &self.workspace,
+            base_commit,
+            &gate_patches,
+            &self.merge_gate_commands,
+            &self.eval_options,
+        )
+        .await;
+        trace_event(
+            store,
+            seq,
+            trace_lock,
+            run_id,
+            None,
+            "merge_gate",
+            json!({
+                "ok": report.ok,
+                "base_commit": base_commit,
+                "isolated_tasks": report.isolated_tasks,
+                "merged_tasks": report.merged_tasks,
+                "issues": report.issues,
+                "gate_commands": report.gate_commands,
+                "eval": report.eval.as_ref().map(|eval| json!({
+                    "ok": eval.ok,
+                    "passed": eval.passed,
+                    "total": eval.total,
+                    "error": eval.error,
+                })),
+            }),
+        );
+        if report.ok {
+            for (_, worktree) in &pending_merge {
+                cleanup_worktree(&self.workspace, worktree);
+            }
+        } else {
+            let failure = report.failure_summary();
+            for (index, worktree) in &pending_merge {
+                if let Some(result) = results.get_mut(*index) {
+                    result.state = TaskState::Failed;
+                    result.error =
+                        Some(format!("{failure}（隔离 worktree 保留：{}）", worktree.path));
+                    result.changed_files.clear();
+                    result.artifacts.clear();
+                }
+            }
+        }
+        (results, Some(report))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn run_single_task(
         &self,
         run_id: &str,
@@ -593,6 +913,8 @@ impl AdeOrchestrator {
         seq: &Arc<AtomicU64>,
         trace_lock: &Arc<Mutex<()>>,
         sink: &AdeEventSink,
+        execution_workspace: &Path,
+        worktree: Option<&IsolatedWorktree>,
     ) -> TaskResult {
         let store = self.store();
         let started_ms = now_ms();
@@ -625,7 +947,8 @@ impl AdeOrchestrator {
             };
             let descriptor = runtime.descriptor();
             runtime_id = Some(descriptor.id.clone());
-            let prompt = build_task_prompt(requirement, work_order, context, task, run_id);
+            let prompt =
+                build_task_prompt(requirement, work_order, context, task, run_id, execution_workspace);
             if let Err(error) = store.write_prompt(run_id, &task.id, &prompt) {
                 return TaskResult {
                     task_id: task.id.clone(),
@@ -655,6 +978,8 @@ impl AdeOrchestrator {
                         "role": task.role,
                         "protocol": descriptor.protocol,
                         "title": task.title,
+                        "workspace": execution_workspace.to_string_lossy(),
+                        "worktree": worktree.map(|worktree| worktree.branch.clone()),
                     }),
                 });
             }
@@ -665,7 +990,7 @@ impl AdeOrchestrator {
                 role: task.role,
             });
 
-            let before = snapshot_changes(&self.workspace);
+            let before = snapshot_changes(execution_workspace);
             let context_path = store.run_dir(run_id).join("context.md");
             let resume_session = last_session.clone().or_else(|| {
                 task.resume_from
@@ -679,7 +1004,7 @@ impl AdeOrchestrator {
                 task_id: task.id.clone(),
                 title: task.title.clone(),
                 prompt,
-                workspace: self.workspace.clone(),
+                workspace: execution_workspace.to_path_buf(),
                 context_files: vec![context_path],
                 model: None,
                 timeout_secs: Some(self.task_timeout_secs),
@@ -722,7 +1047,7 @@ impl AdeOrchestrator {
 
             let request_resume_session = request.resume_session.clone();
             let outcome = runtime.run(request, agent_sink).await;
-            let after = snapshot_changes(&self.workspace);
+            let after = snapshot_changes(execution_workspace);
             let mut changed = changed_between(&before, &after);
             let mut artifacts: Vec<String> = Vec::new();
             match &outcome {
@@ -732,7 +1057,7 @@ impl AdeOrchestrator {
                             artifacts.push(artifact.clone());
                         }
                         if !changed.contains(artifact)
-                            && self.workspace.join(artifact).is_file()
+                            && execution_workspace.join(artifact).is_file()
                             && !artifact.starts_with(ADE_DIR_REL)
                         {
                             changed.push(artifact.clone());
@@ -821,6 +1146,31 @@ impl AdeOrchestrator {
             session_id: last_session,
         }
     }
+}
+
+fn is_write_role(role: AgentRole) -> bool {
+    matches!(role, AgentRole::Coding | AgentRole::Integration)
+}
+
+fn trace_event(
+    store: &AdeStore,
+    seq: &Arc<AtomicU64>,
+    trace_lock: &Arc<Mutex<()>>,
+    run_id: &str,
+    task_id: Option<String>,
+    kind: &str,
+    detail: serde_json::Value,
+) {
+    let _guard = trace_lock.lock().unwrap();
+    let _ = store.append_trace(&TraceRecord {
+        seq: seq.fetch_add(1, Ordering::SeqCst),
+        ts_ms: now_ms(),
+        run_id: run_id.to_string(),
+        task_id,
+        runtime_id: None,
+        kind: kind.to_string(),
+        detail,
+    });
 }
 
 fn new_run_id() -> String {
@@ -957,13 +1307,15 @@ fn build_task_prompt(
     context: &ContextBundle,
     task: &WorkTask,
     run_id: &str,
+    execution_workspace: &Path,
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "# ADE 委托任务（{} / {}）\n\n你是 ADE 编排器委托的执行者，角色：{}。请直接在工作区实施并给出可验证结果。\n\n",
+        "# ADE 委托任务（{} / {}）\n\n你是 ADE 编排器委托的执行者，角色：{}。请直接在工作区实施并给出可验证结果。\n\n执行工作区（所有文件改动必须落在这里）：`{}`\n\n",
         run_id,
         task.id,
-        task.role.label()
+        task.role.label(),
+        execution_workspace.display()
     ));
     out.push_str("## 需求目标\n\n");
     for goal in &requirement.goals {
@@ -1078,6 +1430,8 @@ mod tests {
         WriteFile,
         Fail,
         SummaryOnly,
+        WritePerTask,
+        WriteShared,
     }
 
     #[async_trait]
@@ -1150,13 +1504,46 @@ mod tests {
                     exit_code: Some(0),
                     stderr_tail: String::new(),
                 }),
+                MockMode::WritePerTask => {
+                    let dir = request.workspace.join("src");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let file = dir.join(format!("{}.rs", request.task_id));
+                    std::fs::write(&file, format!("// task {}\n", request.task_id)).unwrap();
+                    sink(AgentRuntimeEvent::TextDelta {
+                        text: format!("已实现 src/{}.rs", request.task_id),
+                    });
+                    Ok(AgentRunOutcome {
+                        ok: true,
+                        summary: format!("已实现 src/{}.rs", request.task_id),
+                        session_id: Some("mock-session".into()),
+                        artifacts: vec![],
+                        exit_code: Some(0),
+                        stderr_tail: String::new(),
+                    })
+                }
+                MockMode::WriteShared => {
+                    let dir = request.workspace.join("src");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(
+                        dir.join("shared.rs"),
+                        format!("// changed by {}\n", request.task_id),
+                    )
+                    .unwrap();
+                    Ok(AgentRunOutcome {
+                        ok: true,
+                        summary: format!("已修改 src/shared.rs（{}）", request.task_id),
+                        session_id: None,
+                        artifacts: vec![],
+                        exit_code: Some(0),
+                        stderr_tail: String::new(),
+                    })
+                }
             }
         }
     }
 
     struct MockSet {
         runtimes: HashMap<String, Arc<dyn ExternalAgentRuntime>>,
-        calls: Arc<AtomicUsize>,
     }
 
     impl AgentRuntimeSet for MockSet {
@@ -1190,13 +1577,7 @@ mod tests {
                 }),
             );
         }
-        (
-            Arc::new(MockSet {
-                runtimes,
-                calls: calls.clone(),
-            }),
-            calls,
-        )
+        (Arc::new(MockSet { runtimes }), calls)
     }
 
     fn ready_requirement_text() -> &'static str {
@@ -1337,7 +1718,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let empty = Arc::new(MockSet {
             runtimes: HashMap::new(),
-            calls: Arc::new(AtomicUsize::new(0)),
         });
         let orchestrator = AdeOrchestrator::new(dir.path(), empty).with_limits(5, 1);
         let run = orchestrator.start(ready_requirement_text(), None).await.unwrap();
@@ -1474,6 +1854,258 @@ mod tests {
         let resumes = runtime.resumes.lock().unwrap();
         assert_eq!(resumes.len(), 4);
         assert_eq!(resumes[3].as_deref(), Some("rec-sess"));
+    }
+
+    fn git_run(cwd: &std::path::Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_git_workspace() -> Option<tempfile::TempDir> {
+        if !crate::ade::isolation::git_available() {
+            return None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        git_run(dir.path(), &["init"]);
+        std::fs::write(dir.path().join("base.txt"), "base\n").unwrap();
+        git_run(dir.path(), &["add", "."]);
+        git_run(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        Some(dir)
+    }
+
+    fn parallel_work_order() -> WorkOrder {
+        let task = |id: &str| WorkTask {
+            id: id.into(),
+            title: format!("并行任务 {id}"),
+            role: AgentRole::Coding,
+            depends_on: vec![],
+            instruction: format!("实现 {id}"),
+            expected_output: "完成".into(),
+            state: TaskState::Pending,
+            assignee: None,
+            attempts: 0,
+            summary: None,
+            artifacts: vec![],
+            changed_files: vec![],
+            error: None,
+            started_ms: None,
+            finished_ms: None,
+            permission: AgentPermissionPolicy::default(),
+            session_id: None,
+            resume_from: None,
+        };
+        WorkOrder {
+            id: "wo-par".into(),
+            requirement_id: "req-par".into(),
+            goal: "并行实现两个独立模块".into(),
+            tasks: vec![task("t1"), task("t2")],
+            preferred_agents: vec![],
+        }
+    }
+
+    fn parallel_run(work_order: WorkOrder) -> AdeRun {
+        let requirement = Requirement {
+            id: "req-par".into(),
+            title: "并行实现".into(),
+            raw: "## 目标\n并行实现两个独立模块\n## 验收标准\n- 两个模块都实现\n- 无冲突合并\n## 约束\n- 不改无关模块".into(),
+            goals: vec!["并行实现两个独立模块".into()],
+            non_goals: vec![],
+            constraints: vec!["不改无关模块".into()],
+            acceptance: vec![
+                AcceptanceCriterion {
+                    id: "ac-1".into(),
+                    text: "两个模块都实现".into(),
+                    verified: false,
+                    evidence: vec![],
+                },
+                AcceptanceCriterion {
+                    id: "ac-2".into(),
+                    text: "无冲突合并".into(),
+                    verified: false,
+                    evidence: vec![],
+                },
+            ],
+            clarifications: vec![],
+            expert_reviews: vec![],
+            skills: vec![],
+            status: RunStatus::ReadyForImplementation,
+        };
+        AdeRun {
+            run_id: "run-par".into(),
+            title: "并行实现".into(),
+            status: RunStatus::ReadyForImplementation,
+            created_ms: now_ms(),
+            updated_ms: now_ms(),
+            requirement,
+            work_order,
+            delivery: None,
+            merge_gate: None,
+        }
+    }
+
+    fn write_passing_corpus(workspace: &std::path::Path) {
+        let check_t1 = if cfg!(windows) {
+            "if not exist src\\t1.rs exit /b 1"
+        } else {
+            "test -f src/t1.rs"
+        };
+        let corpus = crate::ade::EvalCorpus {
+            version: 1,
+            description: "merge gate corpus".into(),
+            cases: vec![crate::ade::EvalCase {
+                id: "merged-t1".into(),
+                title: "合并后 t1 文件存在".into(),
+                description: String::new(),
+                command: check_t1.into(),
+                expect_exit_code: 0,
+                timeout_secs: 10,
+                enabled: true,
+                category: String::new(),
+                tags: vec![],
+            }],
+        };
+        crate::ade::save_corpus(workspace, &corpus).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parallel_write_tasks_use_worktrees_and_pass_merge_gate() {
+        let Some(dir) = init_git_workspace() else {
+            return;
+        };
+        write_passing_corpus(dir.path());
+        let (set, calls) = mock_set(MockMode::WritePerTask);
+        let orchestrator = AdeOrchestrator::new(dir.path(), set).with_limits(5, 1);
+        let mut run = parallel_run(parallel_work_order());
+        orchestrator
+            .execute(&mut run, Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(run.status, RunStatus::WaitingReview);
+        assert!(run.work_order.tasks.iter().all(|t| t.state == TaskState::Done));
+        assert!(dir.path().join("src/t1.rs").is_file());
+        assert!(dir.path().join("src/t2.rs").is_file());
+        let report = run.merge_gate.as_ref().expect("merge gate report");
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.merged_tasks, vec!["t1", "t2"]);
+        let eval = report.eval.as_ref().expect("eval report");
+        assert!(eval.ok && eval.passed == 1, "{eval:?}");
+        // worktree 已清理
+        assert!(!dir
+            .path()
+            .join(".harness/ade/worktrees/run-par/t1")
+            .exists());
+        assert!(!dir
+            .path()
+            .join(".harness/ade/worktrees/run-par/t2")
+            .exists());
+        let trace = orchestrator.store().read_trace("run-par");
+        assert!(trace.iter().any(|t| t.kind == "worktree_created"));
+        assert!(trace.iter().any(|t| t.kind == "merge_gate"));
+    }
+
+    #[tokio::test]
+    async fn parallel_write_overlap_fails_gate_and_keeps_main_untouched() {
+        let Some(dir) = init_git_workspace() else {
+            return;
+        };
+        let (set, _) = mock_set(MockMode::WriteShared);
+        let orchestrator = AdeOrchestrator::new(dir.path(), set).with_limits(5, 1);
+        let mut run = parallel_run(parallel_work_order());
+        orchestrator
+            .execute(&mut run, Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert_eq!(run.status, RunStatus::Failed);
+        assert!(run.work_order.tasks.iter().all(|t| t.state == TaskState::Failed));
+        assert!(run
+            .work_order
+            .tasks
+            .iter()
+            .all(|t| t.error.as_deref().unwrap_or_default().contains("合并门禁失败")));
+        assert!(!dir.path().join("src/shared.rs").exists());
+        let report = run.merge_gate.as_ref().unwrap();
+        assert!(!report.ok);
+        assert!(report.issues.iter().any(|issue| issue.kind == "overlap"));
+        // 失败时为排查保留隔离 worktree
+        assert!(dir.path().join(".harness/ade/worktrees/run-par/t1").exists());
+    }
+
+    #[tokio::test]
+    async fn parallel_write_eval_failure_reverts_and_marks_failed() {
+        let Some(dir) = init_git_workspace() else {
+            return;
+        };
+        let failing = if cfg!(windows) { "exit /b 1" } else { "exit 1" };
+        let corpus = crate::ade::EvalCorpus {
+            version: 1,
+            description: "failing corpus".into(),
+            cases: vec![crate::ade::EvalCase {
+                id: "fail".into(),
+                title: "always fail".into(),
+                description: String::new(),
+                command: failing.into(),
+                expect_exit_code: 0,
+                timeout_secs: 10,
+                enabled: true,
+                category: String::new(),
+                tags: vec![],
+            }],
+        };
+        crate::ade::save_corpus(dir.path(), &corpus).unwrap();
+        let (set, _) = mock_set(MockMode::WritePerTask);
+        let orchestrator = AdeOrchestrator::new(dir.path(), set).with_limits(5, 1);
+        let mut run = parallel_run(parallel_work_order());
+        orchestrator
+            .execute(&mut run, Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert_eq!(run.status, RunStatus::Failed);
+        assert!(run.work_order.tasks.iter().all(|t| t.state == TaskState::Failed));
+        assert!(!dir.path().join("src/t1.rs").exists());
+        assert!(!dir.path().join("src/t2.rs").exists());
+        let report = run.merge_gate.as_ref().unwrap();
+        assert!(!report.ok);
+        assert!(report.issues.iter().any(|issue| issue.kind == "eval_failed"));
+        assert!(report.eval.as_ref().is_some_and(|eval| !eval.ok));
+    }
+
+    #[tokio::test]
+    async fn parallel_write_falls_back_to_sequential_without_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let (set, calls) = mock_set(MockMode::WritePerTask);
+        let orchestrator = AdeOrchestrator::new(dir.path(), set).with_limits(5, 1);
+        let mut run = parallel_run(parallel_work_order());
+        orchestrator
+            .execute(&mut run, Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(run.work_order.tasks.iter().all(|t| t.state == TaskState::Done));
+        assert!(run.merge_gate.is_none());
+        assert!(dir.path().join("src/t1.rs").is_file());
+        assert!(dir.path().join("src/t2.rs").is_file());
     }
 
 }

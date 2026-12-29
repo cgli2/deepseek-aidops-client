@@ -80,6 +80,10 @@ scripts\build.bat package
 - **自我迭代**：真实运行证据 → 改进提案 → 隔离沙箱验证 → 人工批准 → 应用（自动备份）→
   可回滚；支持针对 `deepseek-aidops-stable` 自身的递归改进，驳回经验可固化为经验模板自动复用；
   monitoring 事故与质量指标自动接入演进引擎（`monitoring-ingest.json` 增量扫描 + 去重）。
+- **并行写入隔离与评测语料门禁**：多个独立写任务在各自 `git worktree` 执行，经基线/写集冲突/
+  补丁应用/门禁命令/评测语料五道合并门禁后才落入主工作区（失败自动回滚并保留隔离 worktree）；
+  评测语料 `.harness/eval/corpus.json`（模板 `harness/extensions/eval/corpus-template.json`）
+  同时门禁演进沙箱验证与并行合并。
 
 ```bash
 # 探测本机可用的外部 Agent 与配置目录
@@ -96,6 +100,10 @@ aidops-desktop ade review <run_id> <unit_id> approve "ok"
 # 自我进化：提案 → 沙箱验证 → 人工批准 → 应用 / 回滚
 aidops-desktop ade evolve list
 aidops-desktop ade evolve ingest-monitoring --json
+
+# 评测语料门禁：列出/运行回归语料（失败返回非零退出码）
+aidops-desktop ade eval list --json
+aidops-desktop ade eval run --json
 ```
 
 桌面端侧栏「ADE 工作台」提供同等入口。外部 Agent 可通过 `.harness/agents.json` 覆盖命令、

@@ -4,8 +4,8 @@
 use harness_capability::agent_runtime::{AgentPermissionMode, AgentPermissionPolicy, AgentRuntimeSet};
 use harness_core::error::{Error, Result};
 use harness_runtime::ade::{
-    AdeOrchestrator, AdeStore, EvolutionEngine, EvolutionPatchFile, EvolutionRisk, EvolutionTarget,
-    ReviewDecision, RunStatus, TaskState,
+    load_corpus, run_corpus, AdeOrchestrator, AdeStore, EvalRunOptions, EvolutionEngine,
+    EvolutionPatchFile, EvolutionRisk, EvolutionTarget, ReviewDecision, RunStatus, TaskState,
 };
 use serde::Serialize;
 
@@ -44,6 +44,15 @@ pub enum AdeCommand {
     Evolve {
         sub: EvolveCommand,
     },
+    Eval {
+        sub: EvalCommand,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvalCommand {
+    List { json: bool },
+    Run { json: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,7 +106,8 @@ pub fn parse(args: &[String]) -> std::result::Result<Option<AdeCommand>, String>
       aidops-desktop ade answer <run_id> --defaults | <qid=answer...>\n\
       aidops-desktop ade review <run_id> <unit_id> <approve|reject> [备注...]\n\
       aidops-desktop ade rework <run_id> [说明...]\n\
-      aidops-desktop ade evolve <list|propose|from-run|validate|approve|reject|apply|rollback|ingest-monitoring> ...";
+      aidops-desktop ade evolve <list|propose|from-run|validate|approve|reject|apply|rollback|ingest-monitoring> ...\n\
+      aidops-desktop ade eval <list|run> [--json]";
     let rest: Vec<String> = args.iter().skip(2).cloned().collect();
     let Some(cmd) = rest.first().map(String::as_str) else {
         return Err(usage.to_string());
@@ -213,6 +223,7 @@ pub fn parse(args: &[String]) -> std::result::Result<Option<AdeCommand>, String>
             }))
         }
         "evolve" => parse_evolve(&tail).map(Some),
+        "eval" => parse_eval(&tail).map(Some),
         other => Err(format!("未知 ade 子命令: {other}\n{usage}")),
     }
 }
@@ -346,6 +357,19 @@ fn parse_evolve(tokens: &[String]) -> std::result::Result<AdeCommand, String> {
         other => return Err(format!("未知 evolve 子命令: {other}")),
     };
     Ok(AdeCommand::Evolve { sub: sub_cmd })
+}
+
+fn parse_eval(tokens: &[String]) -> std::result::Result<AdeCommand, String> {
+    let Some(sub) = tokens.first().map(String::as_str) else {
+        return Err("eval 需要子命令: list|run".into());
+    };
+    let json = tokens.iter().skip(1).any(|t| t == "--json");
+    let sub = match sub {
+        "list" => EvalCommand::List { json },
+        "run" => EvalCommand::Run { json },
+        other => return Err(format!("未知 eval 子命令: {other}")),
+    };
+    Ok(AdeCommand::Eval { sub })
 }
 
 pub async fn run(ctx: &harness_core::AppContext, command: AdeCommand) -> Result<()> {
@@ -509,6 +533,75 @@ pub async fn run(ctx: &harness_core::AppContext, command: AdeCommand) -> Result<
         }
         AdeCommand::Evolve { sub } => {
             run_evolve(&workspace, &store, sub).await?;
+        }
+        AdeCommand::Eval { sub } => {
+            run_eval_command(&workspace, sub).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_eval_command(workspace: &std::path::Path, sub: EvalCommand) -> Result<()> {
+    match sub {
+        EvalCommand::List { json } => {
+            let corpus = load_corpus(workspace)?;
+            if json {
+                print_json(&corpus)?;
+            } else {
+                match corpus {
+                    Some(corpus) => {
+                        println!(
+                            "评测语料 v{}（{} 条，启用 {}）：{}",
+                            corpus.version,
+                            corpus.cases.len(),
+                            corpus.enabled_cases().len(),
+                            corpus.description
+                        );
+                        for case in &corpus.cases {
+                            println!(
+                                "- {} [{}] {} · {}（期望退出码 {}）",
+                                case.id,
+                                if case.enabled { "启用" } else { "禁用" },
+                                case.title,
+                                case.command,
+                                case.expect_exit_code
+                            );
+                        }
+                    }
+                    None => println!("未配置评测语料（.harness/eval/corpus.json）"),
+                }
+            }
+        }
+        EvalCommand::Run { json } => {
+            let corpus = load_corpus(workspace)?;
+            let options = EvalRunOptions::from_env();
+            let report = run_corpus(corpus.as_ref(), workspace, &options).await;
+            if json {
+                print_json(&report)?;
+            } else {
+                println!("{}", report.summary());
+                for case in &report.cases {
+                    println!(
+                        "- {} [{}] {}（{}ms）{}",
+                        case.id,
+                        if case.expected_ok { "通过" } else { "失败" },
+                        case.title,
+                        case.duration_ms,
+                        if case.expected_ok || case.output_tail.is_empty() {
+                            String::new()
+                        } else {
+                            format!("：{}", case.output_tail.lines().next().unwrap_or(""))
+                        }
+                    );
+                }
+            }
+            if !report.ok {
+                return Err(Error::Runtime(
+                    report
+                        .error
+                        .unwrap_or_else(|| "评测语料门禁未通过".into()),
+                ));
+            }
         }
     }
     Ok(())
@@ -844,6 +937,22 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_eval_commands() {
+        assert_eq!(
+            parse(&args(&["ade", "eval", "list", "--json"])).unwrap(),
+            Some(AdeCommand::Eval {
+                sub: EvalCommand::List { json: true }
+            })
+        );
+        assert_eq!(
+            parse(&args(&["ade", "eval", "run"])).unwrap(),
+            Some(AdeCommand::Eval {
+                sub: EvalCommand::Run { json: false }
+            })
+        );
     }
 
     #[test]

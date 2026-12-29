@@ -10,6 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use harness_capability::agent_runtime::{AgentPermissionPolicy, AgentRole, AgentRuntimeEvent};
 use serde::{Deserialize, Serialize};
 
+use super::isolation::MergeGateReport;
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -389,7 +391,7 @@ impl TraceRecord {
 }
 
 /// 一次 ADE 运行的全部持久状态。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdeRun {
     pub run_id: String,
     pub title: String,
@@ -400,6 +402,9 @@ pub struct AdeRun {
     pub work_order: WorkOrder,
     #[serde(default)]
     pub delivery: Option<DeliveryPackage>,
+    /// 最近一次并行写入合并门禁报告（未触发并行写入时为空）。
+    #[serde(default)]
+    pub merge_gate: Option<MergeGateReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

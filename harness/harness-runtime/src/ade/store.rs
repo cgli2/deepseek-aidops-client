@@ -236,6 +236,7 @@ mod tests {
             requirement: req,
             work_order: work,
             delivery: None,
+            merge_gate: None,
         }
     }
 

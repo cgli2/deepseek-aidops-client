@@ -7,13 +7,24 @@
 //! - `evolution`：从真实运行证据生成改进提案，沙箱验证 + 人工批准后应用并支持回滚。
 
 pub mod delivery;
+pub mod eval;
 pub mod evolution;
 pub mod head;
+pub mod isolation;
 pub mod models;
 pub mod orchestrator;
 pub mod store;
 
 pub use delivery::{build_delivery, decide_unit};
+pub use eval::{
+    corpus_path, load_corpus, run_corpus, run_corpus_in_workspace, save_corpus, EvalCase, EvalCaseResult,
+    EvalCorpus, EvalReport, EvalRunOptions, EVAL_CORPUS_REL,
+};
+pub use isolation::{
+    cleanup_worktree, create_worktree, git_available, head_commit, is_git_workspace,
+    run_merge_gate, tracked_clean, GateCommandOutcome, GateIssue, IsolatedWorktree, MergeGateReport,
+    MergePatch, WorktreeChange,
+};
 pub use evolution::{
     EvolutionConfig, EvolutionEngine, EvolutionPatchFile, EvolutionProposal, EvolutionRisk,
     EvolutionStage, EvolutionTarget, MonitoringIngestReport, SandboxReport,

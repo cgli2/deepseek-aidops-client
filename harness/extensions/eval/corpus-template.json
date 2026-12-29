@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "description": "ADE 评测语料模板：复制到 <workspace>/.harness/eval/corpus.json 后按项目改写。启用用例会在演进沙箱验证与并行合并门禁中自动执行；示例用例默认 disabled，避免未改写前误触发门禁。",
+  "cases": [
+    {
+      "id": "build",
+      "title": "项目可构建",
+      "description": "替换为项目实际构建命令；timeout_secs 为该用例单独超时。",
+      "command": "cargo check",
+      "expect_exit_code": 0,
+      "timeout_secs": 300,
+      "enabled": false,
+      "category": "build",
+      "tags": ["smoke"]
+    },
+    {
+      "id": "unit-tests",
+      "title": "核心单元测试",
+      "description": "回归语料：修复不得破坏既有行为；失败即门禁不通过。",
+      "command": "cargo test --lib",
+      "expect_exit_code": 0,
+      "timeout_secs": 600,
+      "enabled": false,
+      "category": "regression",
+      "tags": ["unit"]
+    }
+  ]
+}

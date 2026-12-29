@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::models::*;
+use super::eval::{load_corpus, run_corpus, EvalReport, EvalRunOptions};
 use crate::monitoring::event::{AgentEventEnvelope, EventKind};
 use crate::monitoring::incident::{read_wal, quality_report, IncidentBook};
 
@@ -100,13 +101,16 @@ pub struct VerifyCommandResult {
     pub duration_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SandboxReport {
     pub ok: bool,
     pub sandbox_dir: String,
     pub ran_ms: u64,
     pub commands: Vec<VerifyCommandResult>,
     pub error: Option<String>,
+    /// 评测语料执行报告（语料存在或门禁要求时提供）。
+    #[serde(default)]
+    pub eval: Option<EvalReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,7 +127,7 @@ pub struct BackupRecord {
     pub existed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvolutionProposal {
     pub id: String,
     pub title: String,
@@ -167,6 +171,10 @@ pub struct EvolutionConfig {
     /// 沙箱验证命令（在隔离工作区副本中依次执行，全部成功才算通过）。
     pub verify_commands: Vec<String>,
     pub timeout_secs: u64,
+    /// 是否要求评测语料非空（环境变量 `HARNESS_EVAL_GATE_REQUIRED`）。
+    pub eval_required: bool,
+    /// 评测语料最低通过率（环境变量 `HARNESS_EVAL_MIN_PASS_RATE`，默认 1.0）。
+    pub eval_min_pass_rate: f64,
 }
 
 impl Default for EvolutionConfig {
@@ -180,6 +188,7 @@ impl Default for EvolutionConfig {
                     .collect()
             })
             .unwrap_or_default();
+        let eval_options = EvalRunOptions::from_env();
         Self {
             verify_commands,
             timeout_secs: std::env::var("HARNESS_EVOLUTION_TIMEOUT_SECS")
@@ -187,6 +196,18 @@ impl Default for EvolutionConfig {
                 .and_then(|v| v.parse::<u64>().ok())
                 .filter(|v| *v > 0)
                 .unwrap_or(600),
+            eval_required: eval_options.require_cases,
+            eval_min_pass_rate: eval_options.min_pass_rate,
+        }
+    }
+}
+
+impl EvolutionConfig {
+    fn eval_options(&self) -> EvalRunOptions {
+        EvalRunOptions {
+            min_pass_rate: self.eval_min_pass_rate,
+            require_cases: self.eval_required,
+            timeout_secs: None,
         }
     }
 }
@@ -789,9 +810,19 @@ impl EvolutionEngine {
             .map(|list| list.to_vec())
             .filter(|list| !list.is_empty())
             .unwrap_or_else(|| self.config.verify_commands.clone());
-        if commands.is_empty() {
+        let corpus = load_corpus(&self.workspace)?;
+        let has_cases = corpus
+            .as_ref()
+            .map(|c| !c.enabled_cases().is_empty())
+            .unwrap_or(false);
+        if self.config.eval_required && !has_cases {
             return Err(Error::Runtime(
-                "未配置沙箱验证命令：请设置 HARNESS_EVOLUTION_VERIFY_CMD（多条用 ;; 分隔）或显式传入".into(),
+                "评测语料门禁要求至少一条启用的语料：请在 .harness/eval/corpus.json 配置用例".into(),
+            ));
+        }
+        if commands.is_empty() && !has_cases && !self.config.eval_required {
+            return Err(Error::Runtime(
+                "未配置沙箱验证命令或评测语料：请设置 HARNESS_EVOLUTION_VERIFY_CMD 或提供 .harness/eval/corpus.json".into(),
             ));
         }
         let started = Instant::now();
@@ -801,13 +832,34 @@ impl EvolutionEngine {
             .join(&proposal.id);
         let report = match self.prepare_sandbox(&proposal, &sandbox_dir, &commands).await {
             Ok(commands_result) => {
-                let ok = commands_result.iter().all(|c| c.ok);
+                let commands_ok = commands_result.iter().all(|c| c.ok);
+                let eval_report = if commands_ok && corpus.is_some() {
+                    Some(
+                        run_corpus(
+                            corpus.as_ref(),
+                            &sandbox_dir,
+                            &self.config.eval_options(),
+                        )
+                        .await,
+                    )
+                } else if commands_ok && self.config.eval_required {
+                    Some(
+                        run_corpus(None, &sandbox_dir, &self.config.eval_options()).await,
+                    )
+                } else {
+                    None
+                };
+                let eval_ok = eval_report
+                    .as_ref()
+                    .map(|report| report.ok)
+                    .unwrap_or(true);
                 SandboxReport {
-                    ok,
+                    ok: commands_ok && eval_ok,
                     sandbox_dir: sandbox_dir.to_string_lossy().to_string(),
                     ran_ms: started.elapsed().as_millis() as u64,
                     commands: commands_result,
                     error: None,
+                    eval: eval_report,
                 }
             }
             Err(error) => SandboxReport {
@@ -816,6 +868,7 @@ impl EvolutionEngine {
                 ran_ms: started.elapsed().as_millis() as u64,
                 commands: Vec::new(),
                 error: Some(error.to_string()),
+                eval: None,
             },
         };
         let ok = report.ok;
@@ -1159,6 +1212,8 @@ mod tests {
         EvolutionEngine::new(workspace).with_config(EvolutionConfig {
             verify_commands: verify_cmd(),
             timeout_secs: 10,
+            eval_required: false,
+            eval_min_pass_rate: 1.0,
         })
     }
 
@@ -1314,6 +1369,7 @@ mod tests {
             requirement,
             work_order: order,
             delivery: Some(delivery),
+            merge_gate: None,
         };
         let created = engine.propose_from_run(&run).unwrap();
         assert_eq!(created.len(), 1);
@@ -1458,6 +1514,96 @@ mod tests {
         let third = engine.ingest_monitoring().unwrap();
         assert_eq!(third.processed_files, 1);
         assert!(third.created_proposals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn eval_corpus_gates_sandbox_and_required_empty_corpus_fails() {
+        use super::super::eval::{save_corpus, EvalCase, EvalCorpus};
+        let dir = temp_workspace();
+        let corpus_case_ok = if cfg!(windows) {
+            "if not exist patched.txt exit /b 1"
+        } else {
+            "test -f patched.txt"
+        };
+        let corpus_case_fail = if cfg!(windows) { "exit /b 1" } else { "exit 1" };
+        let make_corpus = |command: &str| EvalCorpus {
+            version: 1,
+            description: "sandbox eval".into(),
+            cases: vec![EvalCase {
+                id: "c1".into(),
+                title: "c1".into(),
+                description: String::new(),
+                command: command.into(),
+                expect_exit_code: 0,
+                timeout_secs: 10,
+                enabled: true,
+                category: String::new(),
+                tags: vec![],
+            }],
+        };
+        save_corpus(dir.path(), &make_corpus(corpus_case_ok)).unwrap();
+        let engine = EvolutionEngine::new(dir.path()).with_config(EvolutionConfig {
+            verify_commands: vec![],
+            timeout_secs: 10,
+            eval_required: true,
+            eval_min_pass_rate: 1.0,
+        });
+        let pass_proposal = engine
+            .propose(
+                "新增文件",
+                "评测语料应通过",
+                EvolutionTarget::Code,
+                EvolutionRisk::Low,
+                vec![],
+                vec![EvolutionPatchFile {
+                    path: "patched.txt".into(),
+                    content: "ok\n".into(),
+                }],
+                false,
+            )
+            .unwrap();
+        let validated = engine.validate(&pass_proposal.id, None).await.unwrap();
+        assert_eq!(validated.stage, EvolutionStage::SandboxVerified, "{:?}", validated.sandbox);
+        let report = validated.sandbox.as_ref().unwrap();
+        let eval = report.eval.as_ref().expect("eval report");
+        assert!(eval.ok && eval.passed == 1 && eval.total == 1, "{eval:?}");
+        assert!(report.commands.is_empty());
+
+        save_corpus(dir.path(), &make_corpus(corpus_case_fail)).unwrap();
+        let fail_proposal = engine
+            .propose(
+                "另一个文件",
+                "评测语料应失败",
+                EvolutionTarget::Code,
+                EvolutionRisk::Low,
+                vec![],
+                vec![EvolutionPatchFile {
+                    path: "other.txt".into(),
+                    content: "x\n".into(),
+                }],
+                false,
+            )
+            .unwrap();
+        let failed = engine.validate(&fail_proposal.id, None).await.unwrap();
+        assert_eq!(failed.stage, EvolutionStage::Proposed);
+        let report = failed.sandbox.as_ref().unwrap();
+        assert!(!report.ok);
+        assert!(report.eval.as_ref().is_some_and(|eval| !eval.ok && eval.failed == 1));
+
+        // eval_required 且语料缺失 → 直接拒绝验证
+        let _ = fs::remove_file(super::super::eval::corpus_path(dir.path()));
+        let missing_proposal = engine
+            .propose(
+                "无语料",
+                "缺少语料应拒绝",
+                EvolutionTarget::Code,
+                EvolutionRisk::Low,
+                vec![],
+                vec![],
+                false,
+            )
+            .unwrap();
+        assert!(engine.validate(&missing_proposal.id, None).await.is_err());
     }
 
     #[test]

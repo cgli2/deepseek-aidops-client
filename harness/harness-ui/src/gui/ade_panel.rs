@@ -5,8 +5,9 @@ use std::path::PathBuf;
 
 use harness_capability::agent_runtime::{AgentPermissionMode, AgentPermissionPolicy};
 use harness_runtime::ade::{
-    AdeOrchestrator, AdeRun, AdeStore, EvolutionEngine, EvolutionPatchFile,
-    EvolutionStage, EvolutionTarget, ReviewDecision, ReviewVerdict, RunStatus, TaskState,
+    load_corpus, run_corpus, AdeOrchestrator, AdeRun, AdeStore, EvalRunOptions, EvolutionEngine,
+    EvolutionPatchFile, EvolutionStage, EvolutionTarget, ReviewDecision, ReviewVerdict, RunStatus,
+    TaskState,
 };
 
 use super::fonts::{FONT_BODY, FONT_CAPTION, FONT_CODE, FONT_SECONDARY, FONT_TITLE, FONT_UI};
@@ -26,6 +27,7 @@ enum AdeAction {
     ProposeFromRun { run_id: String },
     NewSelfProposal { note: String },
     IngestMonitoring,
+    RunEval,
     RefreshAgents,
 }
 
@@ -409,6 +411,29 @@ fn show_run(state: &mut AppState, ui: &mut egui::Ui, pal: &Palette, actions: &mu
             );
         }
     }
+    if let Some(gate) = &run.merge_gate {
+        ui.label(
+            egui::RichText::new(format!(
+                "并行合并门禁：{}（合并任务 {} 个，问题 {} 个{}）",
+                if gate.ok { "通过" } else { "失败" },
+                gate.merged_tasks.len(),
+                gate.issues.len(),
+                gate.eval
+                    .as_ref()
+                    .map(|eval| format!("，{}", eval.summary()))
+                    .unwrap_or_default()
+            ))
+            .size(FONT_SECONDARY)
+            .color(if gate.ok { pal.success } else { pal.err_text }),
+        );
+        for issue in &gate.issues {
+            ui.label(
+                egui::RichText::new(format!("· [{}] {}", issue.kind, issue.detail))
+                    .size(FONT_CAPTION)
+                    .color(pal.err_text),
+            );
+        }
+    }
     ui.add_space(8.0);
 
     // ── 尾部：最小审查单元 ──
@@ -732,6 +757,13 @@ fn show_evolution(
         {
             actions.push(AdeAction::IngestMonitoring);
         }
+        if ui
+            .add_enabled(!state.ade_busy, egui::Button::new("运行评测语料"))
+            .on_hover_text("在工作区执行 .harness/eval/corpus.json 的评测用例")
+            .clicked()
+        {
+            actions.push(AdeAction::RunEval);
+        }
     });
     ui.add_space(8.0);
     if state.ade_evolution.is_empty() {
@@ -817,6 +849,13 @@ fn show_evolution(
                             ))
                             .size(FONT_CAPTION)
                             .color(pal.dim),
+                        );
+                    }
+                    if let Some(eval) = &report.eval {
+                        ui.label(
+                            egui::RichText::new(eval.summary())
+                                .size(FONT_SECONDARY)
+                                .color(if eval.ok { pal.success } else { pal.err_text }),
                         );
                     }
                 }
@@ -1152,6 +1191,20 @@ fn run_action(state: &mut AppState, action: AdeAction) {
                     report.incidents,
                     report.created_proposals.len()
                 ))
+            });
+        }
+        AdeAction::RunEval => {
+            let ws = PathBuf::from(&state.active_project);
+            spawn_bg(state, "正在运行评测语料…", async move {
+                let corpus = load_corpus(&ws).map_err(|e| e.to_string())?;
+                let options = EvalRunOptions::from_env();
+                let report = run_corpus(corpus.as_ref(), &ws, &options).await;
+                let summary = report.summary();
+                if report.ok {
+                    Ok(summary)
+                } else {
+                    Err(report.error.unwrap_or(summary))
+                }
             });
         }
         AdeAction::RefreshAgents => {

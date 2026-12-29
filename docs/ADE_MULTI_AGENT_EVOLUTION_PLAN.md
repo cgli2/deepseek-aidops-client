@@ -1,6 +1,6 @@
 # ADE 多 Agent 协作与自我迭代重构方案（已落地首版）
 
-> 状态：Phase 1 核心闭环已实现并通过单元测试；后续阶段见 §8。
+> 状态：原方案全部落地（Phase 1 核心闭环 + P2 + P3 + P3+），已通过单元测试、Python CLI E2E 与本机真实 OpenCode ACP 端到端验证；§12 为可选扩展方向，非原方案待办。
 > 目标：把 `deepseek-aidops-stable`（harness）从「单 Agent 桌面运行时」升级为
 > **ADE（Agentic Development Environment）**：人类只管头尾，中间实施/测试/集成
 > 交给 Codex / Claude Code / Qoder / WorkBuddy / OpenCode 等多 Agent；并让系统能基于
@@ -266,7 +266,7 @@ Consumer（ADE 编排器 / UI / CLI）只依赖上述 trait，换 Provider 零�
   LF 归一化处理 Windows CRLF）；无冲突则自动合并并记录 `resolved_overlaps`，存在冲突/一方删除一方修改
   才判 `overlap_conflict` 并回滚；回滚按实际写入文件从基线恢复，不触碰用户未跟踪文件。
 
-## 12. 后续可扩展方向
+## 12. 后续可扩展方向（非原方案待办）
 
 - 跨运行共享事实的更细粒度置信度衰减与冲突裁决；
 - MCP tools（而不仅是 resources）接入与按角色授权；

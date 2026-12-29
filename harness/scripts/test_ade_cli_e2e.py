@@ -113,6 +113,48 @@ for raw in sys.stdin:
         }})
 '''
 
+FAKE_MCP_SERVER = r'''
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"resources": {}},
+            "serverInfo": {"name": "fake-mcp", "version": "1.0"}
+        }})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "resources/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"resources": [
+            {"uri": "mem://docs/guide", "name": "交付指南", "mimeType": "text/plain"},
+            {"uri": "mem://docs/other", "name": "其他文档", "mimeType": "text/plain"},
+            {"uri": "file:///ignored.txt", "name": "应被过滤", "mimeType": "text/plain"}
+        ]}})
+    elif method == "resources/read":
+        uri = (msg.get("params") or {}).get("uri", "")
+        send({"jsonrpc": "2.0", "id": mid, "result": {"contents": [{
+            "uri": uri,
+            "mimeType": "text/plain",
+            "text": "MCP_GUIDE: 导出功能必须验证开关切换与关闭后不导出。 URI=" + uri
+        }]}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "unknown method"}})
+'''
+
 VERIFY_SCRIPT = r'''
 import pathlib, sys
 p = pathlib.Path("desired_note.txt")
@@ -233,7 +275,7 @@ def main():
         assert all(t["assignee"] == "fake" for t in tasks)
         assert any("src/feature.py" in t["changed_files"] for t in tasks), tasks
         delivery = run1["delivery"]
-        assert any(u["title"].endswith("src/feature.py") for u in delivery["units"]), delivery["units"]
+        assert any("src/feature.py" in u["title"] for u in delivery["units"]), delivery["units"]
         assert any(u["kind"] == "acceptance_check" for u in delivery["units"])
         run_dir = ws / ".harness" / "ade" / "runs" / run1["run_id"]
         assert (run_dir / "trace.jsonl").is_file()
@@ -520,6 +562,103 @@ def main():
         fsandbox = failed_validation["sandbox"]
         assert fsandbox["ok"] is False and fsandbox["eval"]["failed"] == 1, fsandbox
         print("[e2e] eval corpus gate ok")
+
+        # 恢复可通过的评测语料，供后续演进验证使用
+        corpus_path.write_text(json.dumps(passing_corpus, ensure_ascii=False), encoding="utf-8")
+
+        # 12. 上下文共享：跨运行事实库 + MCP 资源 + 预算裁剪；hunk 级审查单元；trace/facts CLI
+        mcp_script = ws / "fake_mcp_server.py"
+        mcp_script.write_text(FAKE_MCP_SERVER, encoding="utf-8")
+        mcp_cfg = ws / ".harness" / "ade" / "mcp.json"
+        mcp_cfg.parent.mkdir(parents=True, exist_ok=True)
+        mcp_cfg.write_text(
+            json.dumps({
+                "servers": [{
+                    "name": "docs",
+                    "command": "python",
+                    "args": ["-I", str(mcp_script)],
+                    "resource_filters": ["mem://docs/*"],
+                    "max_resources": 4,
+                    "timeout_secs": 15,
+                }]
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        # 切回可产生全新文件改动的假 CLI Agent，便于验证 hunk 级 diff
+        agents_cfg.write_text(
+            json.dumps([*builtin_disabled, cli_agent], ensure_ascii=False), encoding="utf-8"
+        )
+        facts_before = run_json(exe, ws, ["ade", "facts", "--json"])
+        assert len(facts_before["facts"]) > 0, facts_before
+        ctx_run = run_json(exe, ws, ["ade", "start", requirement, "--auto-answer", "--json"])
+        assert ctx_run["status"] == "waiting_review", ctx_run["status"]
+        ctx_dir = ws / ".harness" / "ade" / "runs" / ctx_run["run_id"]
+        mcp_resources = json.loads((ctx_dir / "mcp-resources.json").read_text(encoding="utf-8"))
+        uris = [r["uri"] for r in mcp_resources]
+        assert "mem://docs/guide" in uris and "file:///ignored.txt" not in uris, uris
+        prompt_text = (ctx_dir / "prompts" / "t1.md").read_text(encoding="utf-8")
+        assert "## MCP 资源摘录" in prompt_text and "MCP_GUIDE" in prompt_text, prompt_text[:500]
+        assert "## 共享事实" in prompt_text, prompt_text[:1200]
+        trace_text = (ctx_dir / "trace.jsonl").read_text(encoding="utf-8")
+        assert "mcp_resources_loaded" in trace_text
+        # hunk 级审查单元 + 结构化 diff
+        file_units = [u for u in ctx_run["delivery"]["units"] if u["kind"] == "file_diff" and u.get("hunk")]
+        assert file_units, ctx_run["delivery"]["units"]
+        assert "Hunk #" in file_units[0]["title"], file_units[0]["title"]
+        hunk = file_units[0]["hunk"]
+        assert hunk["lines"] and any(line["kind"] == "added" for line in hunk["lines"]), hunk
+        # trace / facts CLI
+        task_trace = run_json(exe, ws, ["ade", "trace", ctx_run["run_id"], "--task", "t1", "--json"])
+        assert task_trace and all(r["task_id"] == "t1" for r in task_trace), task_trace[:2]
+        full_trace = run_json(exe, ws, ["ade", "trace", ctx_run["run_id"], "--json"])
+        assert len(full_trace) >= len(task_trace)
+        facts_after = run_json(exe, ws, ["ade", "facts", "--json"])
+        assert len(facts_after["facts"]) >= len(facts_before["facts"]), facts_after
+        print("[e2e] shared facts + mcp + hunk review + trace/facts cli ok")
+
+        # 13. 监控复验闭环：提案应用后追加监控事件 → ingest 自动评估改善
+        fu_spool = ws / ".harness" / "self-monitor" / "spool" / "turn-fu"
+        fu_spool.mkdir(parents=True, exist_ok=True)
+        def mon_ev(eid, seq, ts, session, cls, kind, severity=None):
+            event = {"event_id": eid, "schema_version": 1, "seq": seq, "ts_ms": ts,
+                     "session_id": session, "class": cls, "kind": kind}
+            if severity:
+                event["severity"] = severity
+            return event
+        (fu_spool / "events-000001.jsonl").write_text("\n".join(json.dumps(e) for e in [
+            mon_ev("fu-b1", 1, 5_000_000, "sess-fu-cli", "Anomaly",
+                   {"RepeatedConclusion": {"fingerprint": "loop", "repeat_count": 3}}, "S2"),
+            mon_ev("fu-b2", 2, 5_000_001, "sess-fu-cli", "Mitigation",
+                   {"GuardTerminated": {"reason": "no progress fu"}}, "S1"),
+        ]) + "\n", encoding="utf-8")
+        ingest_fu = run_json(exe, ws, ["ade", "evolve", "ingest-monitoring", "--json"])
+        proposals_fu = run_json(exe, ws, ["ade", "evolve", "list", "--json"])
+        fu_prop = next(
+            p for p in proposals_fu
+            if (p.get("source_ref") or "").startswith("monitoring:incident:sess-fu-cli#")
+        )
+        validated_fu = run_json(exe, ws, ["ade", "evolve", "validate", fu_prop["id"]])
+        assert validated_fu["stage"] == "sandbox_verified", validated_fu.get("sandbox")
+        run_json(exe, ws, ["ade", "evolve", "approve", fu_prop["id"], "--note", "复验测试"])
+        applied_fu = run_json(exe, ws, ["ade", "evolve", "apply", fu_prop["id"]])
+        followup = applied_fu["followup"]
+        assert followup["status"] == "pending" and followup["kind"] == "incident", followup
+        created_ms = followup["created_ms"]
+        import time as _time
+        post_ts = max(int(_time.time() * 1000), created_ms) + 60_000
+        (fu_spool / "events-000002.jsonl").write_text("\n".join(json.dumps(e) for e in [
+            mon_ev("fu-p1", 1, post_ts, "sess-fu-cli", "ControlFlow", "TurnStarted"),
+            mon_ev("fu-p2", 2, post_ts + 1, "sess-fu-cli", "ControlFlow", "TurnFinished"),
+        ]) + "\n", encoding="utf-8")
+        ingest_fu2 = run_json(exe, ws, ["ade", "evolve", "ingest-monitoring", "--json"])
+        updates = ingest_fu2.get("followup_updates") or []
+        assert any(u["proposal_id"] == fu_prop["id"] and u["status"] == "improved" for u in updates), updates
+        followups_cli = run_json(exe, ws, ["ade", "evolve", "followups", "--json"])
+        matched = [p for p in followups_cli["proposals"] if p["proposal_id"] == fu_prop["id"]]
+        assert matched and matched[0]["followup"]["status"] == "improved", matched
+        ledger_fu = (ws / ".harness" / "evolution" / "ledger.jsonl").read_text(encoding="utf-8")
+        assert "followup_pending" in ledger_fu and "followup_improved" in ledger_fu
+        print("[e2e] monitoring follow-up loop ok")
 
         print("[e2e] ALL PASSED")
     finally:

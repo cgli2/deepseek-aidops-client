@@ -170,6 +170,9 @@ Consumer（ADE 编排器 / UI / CLI）只依赖上述 trait，换 Provider 零�
   aidops-desktop ade evolve list | from-run <run_id> | propose ... | validate <id> [--cmd ...] | approve <id> | apply <id> | rollback <id> | ingest-monitoring [--json]
   aidops-desktop ade eval list [--json]
   aidops-desktop ade eval run [--json]
+  aidops-desktop ade trace <run_id> [--task <task_id>] [--limit <n>] [--json]
+  aidops-desktop ade facts [--json]
+  aidops-desktop ade evolve followups [--json]
   ```
 - GUI：侧栏「ADE 工作台」四个页签：任务台（头）/ 执行与验收（中/尾）/ Agent 舰队 / 自我进化。
 
@@ -216,9 +219,56 @@ Consumer（ADE 编排器 / UI / CLI）只依赖上述 trait，换 Provider 零�
 - UI：演进提案卡片展示沙箱语料通过数；运行详情展示并行合并门禁结论与评测摘要，
   「自我进化」页提供「运行评测语料」按钮。
 
-## 11. 后续阶段（待迭代）
+## 11. P3+ 已完成项
 
-- **P3+ 上下文共享增强**：跨运行共享事实库与 MCP 资源；对超长上下文做摘要/引用而非全量重放。
-- **P3+ 审查单元增强**：按 diff hunk 生成更小粒度单元；前端可视化 diff；一键跳转执行痕迹。
-- **P3+ 监控复验闭环**：提案应用后自动追踪后续监控指标是否改善，形成「监控 → 提案 → 沙箱 → 批准 → 落地 → 复验」。
-- **P3+ 合并门禁增强**：基于 LHA AST 契约锁的跨语言公共签名兼容检查与并发写合并自动裁决。
+### 11.1 上下文共享增强（跨运行事实库 + MCP 资源 + 预算裁剪）
+
+- 跨运行共享事实库 `.harness/ade/shared/facts.json`（`SharedFactStore`）：`key/value/source_run/source_task/evidence`
+  去重合并、上限淘汰、按需求/任务相关性检索；任务完成结论、验收通过/驳回结论自动写入，
+  新运行开始时相关事实注入共享上下文与提示词；CLI `ade facts [--json]` 可查看。
+- MCP resources 客户端（`ade::mcp`）：`<workspace>/.harness/ade/mcp.json`（`HARNESS_ADE_MCP_CONFIG` 可覆盖）
+  配置 stdio MCP Server、URI 过滤、数量/字符/超时上限；拉取 `resources/list` + `resources/read`
+  文本摘录注入上下文，完整内容写入 `runs/<run_id>/mcp-resources.json`；单 Server 失败只告警降级。
+- 上下文预算（`ade::context`）：`HARNESS_ADE_CONTEXT_BUDGET`（默认 12000 字符）约束软上下文；
+  技能/共享事实/上游交接/MCP 资源/产物只放摘要与引用（预算不足时给出路径/文件引用），
+  硬约束（目标/约束/验收标准）始终完整注入；完整内容保留在 `context.md`、`mcp-resources.json`
+  与 `shared/facts.json`，避免超长上下文全量重放。
+
+### 11.2 审查单元增强（hunk 级 + diff 可视化 + 痕迹跳转）
+
+- `delivery` 解析 unified diff 为逐 hunk 审查单元（`ReviewUnit.hunk` 含文件、hunk 头、新旧起始行、
+  逐行 `DiffLineKind` 上下文/新增/删除、截断标记）；新文件合成新增行 hunk；单文件 hunk 与总单元数设上限，
+  超出聚合为摘要单元；无 diff hunk 时回退文件级单元。
+- 前端 ADE 工作台：hunk 单元按新增/删除/上下文着色彩色渲染 diff；任务行与审查单元提供
+  「查看痕迹 / 痕迹」按钮打开执行痕迹窗口（按任务过滤、显示 seq/kind/task/runtime/detail）。
+- CLI：`ade trace <run_id> [--task <id>] [--limit n] [--json]` 读取 `trace.jsonl` 并过滤输出。
+
+### 11.3 监控复验闭环
+
+- `EvolutionProposal.followup`：提案 `apply` 成功时记录应用时刻的监控基线（事件总数/事故/采集溢出/
+  交付证据缺口/高危信号/最大重复）与来源目标（incident / tap_overflow / delivery_evidence_gap /
+  severe_signals / general），状态 `Pending`。
+- `EvolutionEngine::evaluate_followups()`：扫描应用后时间窗口的监控事件（按目标会话过滤），与基线对比给出
+  `Improved / NotImproved`（交付判定无新数据时继续等待），记录观测值与结论并写 ledger
+  （`followup_pending / followup_improved / followup_not_improved`）。
+- `ingest_monitoring()` 末尾自动调用复验评估（`MonitoringIngestReport.followup_updates`）；
+  rollback 会把待观察复验标记为终止；CLI `ade evolve followups [--json]`；
+  UI 提案卡片展示复验状态/观测值，并提供「复验检查」按钮。
+
+### 11.4 合并门禁增强（AST 契约锁 + 并发写自动裁决）
+
+- 合并门禁接入 LHA `ContractLock`（Rust / TypeScript / TSX）：应用补丁前后各采集公共契约快照，
+  删除或变更公共签名（`contract_break`）或引入语法错误（`contract_capture_failed`）直接回滚失败；
+  基线采集失败时降级为告警跳过强制；`HARNESS_ADE_CONTRACT_GATE=0` 可关闭；结果写入
+  `MergeGateReport.contracts` 与 `trace.jsonl`。
+- 并发写同文件自动裁决：不同任务修改同一路径不再一律拒绝，而是逐文件三方合并
+  （base=基线 blob、ours=主工作区当前内容、theirs=任务隔离 worktree 版本，`git merge-file` 并统一
+  LF 归一化处理 Windows CRLF）；无冲突则自动合并并记录 `resolved_overlaps`，存在冲突/一方删除一方修改
+  才判 `overlap_conflict` 并回滚；回滚按实际写入文件从基线恢复，不触碰用户未跟踪文件。
+
+## 12. 后续可扩展方向
+
+- 跨运行共享事实的更细粒度置信度衰减与冲突裁决；
+- MCP tools（而不仅是 resources）接入与按角色授权；
+- 合并冲突的人工辅助裁决界面与按文件回滚；
+- 评测语料按变更范围智能选择（相关用例优先）与基线漂移检测。

@@ -561,7 +561,7 @@ fn slugify(text: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-fn tokenize(text: &str) -> HashSet<String> {
+pub(crate) fn tokenize(text: &str) -> HashSet<String> {
     let lower = text.to_lowercase();
     let mut tokens = HashSet::new();
     let mut ascii_word = String::new();

@@ -25,13 +25,48 @@ pub fn resolve_program(program: &str) -> Option<PathBuf> {
     }
     let candidate = Path::new(program);
     if candidate.is_absolute() || program.contains('/') || program.contains('\\') {
-        return executable_exists(candidate).then(|| candidate.to_path_buf());
+        if executable_exists(candidate) {
+            // Windows：npm 全局安装常同时存在无扩展 sh 脚本与 .cmd shim；
+            // CreateProcess 无法直接启动 sh 脚本，显式路径无扩展名时优先同目录 .cmd/.exe。
+            #[cfg(windows)]
+            for ext in executable_extensions() {
+                let alt = PathBuf::from(format!("{program}{ext}"));
+                if executable_exists(&alt) {
+                    return Some(alt);
+                }
+            }
+            return Some(candidate.to_path_buf());
+        }
+        #[cfg(windows)]
+        for ext in executable_extensions() {
+            let alt = PathBuf::from(format!("{program}{ext}"));
+            if executable_exists(&alt) {
+                return Some(alt);
+            }
+        }
+        return None;
     }
     let path_var = std::env::var_os("PATH")?;
     let exts = executable_extensions();
     for dir in std::env::split_paths(&path_var) {
         let base = dir.join(program);
         if executable_exists(&base) {
+            // Windows 上无扩展名文件可能是 sh 脚本，优先找 .exe/.cmd 等可执行扩展。
+            #[cfg(windows)]
+            {
+                let has_exec_ext = base
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| {
+                        exts.iter()
+                            .any(|allowed| allowed.trim_start_matches('.') == ext.to_ascii_lowercase())
+                    })
+                    .unwrap_or(false);
+                if has_exec_ext {
+                    return Some(base);
+                }
+            }
+            #[cfg(not(windows))]
             return Some(base);
         }
         for ext in &exts {
@@ -350,6 +385,25 @@ mod tests {
     fn resolve_program_finds_existing_absolute_path() {
         let exe = std::env::current_exe().unwrap();
         assert!(resolve_program(&exe.to_string_lossy()).is_some());
+    }
+
+    #[test]
+    fn resolve_program_prefers_executable_shim_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim_base = dir.path().join("mytool");
+        std::fs::write(&shim_base, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::write(dir.path().join("mytool.cmd"), "@echo hi\n").unwrap();
+        let resolved = resolve_program(&shim_base.to_string_lossy()).unwrap();
+        if cfg!(windows) {
+            assert_eq!(
+                resolved.extension().and_then(|e| e.to_str()),
+                Some("cmd"),
+                "resolved={}",
+                resolved.display()
+            );
+        } else {
+            assert_eq!(resolved, shim_base);
+        }
     }
 
     #[test]

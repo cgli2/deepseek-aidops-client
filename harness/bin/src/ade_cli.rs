@@ -5,7 +5,8 @@ use harness_capability::agent_runtime::{AgentPermissionMode, AgentPermissionPoli
 use harness_core::error::{Error, Result};
 use harness_runtime::ade::{
     load_corpus, run_corpus, AdeOrchestrator, AdeStore, EvalRunOptions, EvolutionEngine,
-    EvolutionPatchFile, EvolutionRisk, EvolutionTarget, ReviewDecision, RunStatus, TaskState,
+    EvolutionPatchFile, EvolutionRisk, EvolutionTarget, ReviewDecision, RunStatus, SharedFactStore,
+    TaskState,
 };
 use serde::Serialize;
 
@@ -46,6 +47,15 @@ pub enum AdeCommand {
     },
     Eval {
         sub: EvalCommand,
+    },
+    Trace {
+        run_id: String,
+        task_id: Option<String>,
+        limit: usize,
+        json: bool,
+    },
+    Facts {
+        json: bool,
     },
 }
 
@@ -92,6 +102,9 @@ pub enum EvolveCommand {
     IngestMonitoring {
         json: bool,
     },
+    Followups {
+        json: bool,
+    },
 }
 
 pub fn parse(args: &[String]) -> std::result::Result<Option<AdeCommand>, String> {
@@ -107,7 +120,9 @@ pub fn parse(args: &[String]) -> std::result::Result<Option<AdeCommand>, String>
       aidops-desktop ade review <run_id> <unit_id> <approve|reject> [备注...]\n\
       aidops-desktop ade rework <run_id> [说明...]\n\
       aidops-desktop ade evolve <list|propose|from-run|validate|approve|reject|apply|rollback|ingest-monitoring> ...\n\
-      aidops-desktop ade eval <list|run> [--json]";
+      aidops-desktop ade eval <list|run> [--json]\n\
+      aidops-desktop ade trace <run_id> [--task <task_id>] [--limit <n>] [--json]\n\
+      aidops-desktop ade facts [--json]";
     let rest: Vec<String> = args.iter().skip(2).cloned().collect();
     let Some(cmd) = rest.first().map(String::as_str) else {
         return Err(usage.to_string());
@@ -224,6 +239,41 @@ pub fn parse(args: &[String]) -> std::result::Result<Option<AdeCommand>, String>
         }
         "evolve" => parse_evolve(&tail).map(Some),
         "eval" => parse_eval(&tail).map(Some),
+        "trace" => {
+            let run_id = tail.first().cloned().ok_or("trace 需要 run_id")?;
+            let mut task_id = None;
+            let mut limit = 200usize;
+            let mut json = false;
+            let mut idx = 1;
+            while idx < tail.len() {
+                let token = &tail[idx];
+                if token == "--json" {
+                    json = true;
+                } else if token == "--task" {
+                    idx += 1;
+                    task_id = tail.get(idx).cloned();
+                } else if let Some(value) = token.strip_prefix("--task=") {
+                    task_id = Some(value.to_string());
+                } else if token == "--limit" {
+                    idx += 1;
+                    if let Some(value) = tail.get(idx) {
+                        limit = value.parse::<usize>().unwrap_or(200);
+                    }
+                } else if let Some(value) = token.strip_prefix("--limit=") {
+                    limit = value.parse::<usize>().unwrap_or(200);
+                }
+                idx += 1;
+            }
+            Ok(Some(AdeCommand::Trace {
+                run_id,
+                task_id,
+                limit,
+                json,
+            }))
+        }
+        "facts" => Ok(Some(AdeCommand::Facts {
+            json: has(&tail, "--json"),
+        })),
         other => Err(format!("未知 ade 子命令: {other}\n{usage}")),
     }
 }
@@ -352,6 +402,9 @@ fn parse_evolve(tokens: &[String]) -> std::result::Result<AdeCommand, String> {
             proposal_id: tail.first().cloned().ok_or("rollback 需要 proposal_id")?,
         },
         "ingest-monitoring" | "ingest" => EvolveCommand::IngestMonitoring {
+            json: tail.iter().any(|t| t == "--json"),
+        },
+        "followups" | "followup" => EvolveCommand::Followups {
             json: tail.iter().any(|t| t == "--json"),
         },
         other => return Err(format!("未知 evolve 子命令: {other}")),
@@ -537,6 +590,56 @@ pub async fn run(ctx: &harness_core::AppContext, command: AdeCommand) -> Result<
         AdeCommand::Eval { sub } => {
             run_eval_command(&workspace, sub).await?;
         }
+        AdeCommand::Trace {
+            run_id,
+            task_id,
+            limit,
+            json,
+        } => {
+            let mut records = store.read_trace(&run_id);
+            if let Some(task) = task_id.as_deref() {
+                records.retain(|record| record.task_id.as_deref() == Some(task));
+            }
+            if limit > 0 && records.len() > limit {
+                records = records.split_off(records.len() - limit);
+            }
+            if json {
+                print_json(&records)?;
+            } else if records.is_empty() {
+                println!("运行 {run_id} 暂无匹配的执行痕迹");
+            } else {
+                for record in &records {
+                    let detail = serde_json::to_string(&record.detail).unwrap_or_default();
+                    println!(
+                        "#{} [{}] task={} runtime={} {}",
+                        record.seq,
+                        record.kind,
+                        record.task_id.as_deref().unwrap_or("-"),
+                        record.runtime_id.as_deref().unwrap_or("-"),
+                        detail.chars().take(300).collect::<String>()
+                    );
+                }
+            }
+        }
+        AdeCommand::Facts { json } => {
+            let facts = SharedFactStore::load(&workspace)?;
+            if json {
+                print_json(&facts)?;
+            } else if facts.facts.is_empty() {
+                println!("暂无跨运行共享事实");
+            } else {
+                println!("跨运行共享事实（{} 条）：", facts.facts.len());
+                for fact in &facts.facts {
+                    println!(
+                        "- [{}:{}] {}：{}",
+                        fact.source_run,
+                        fact.source_task.as_deref().unwrap_or("-"),
+                        fact.key,
+                        fact.value.chars().take(160).collect::<String>()
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -694,6 +797,59 @@ async fn run_evolve(workspace: &std::path::Path, store: &AdeStore, sub: EvolveCo
         EvolveCommand::Rollback { proposal_id } => {
             let proposal = engine.rollback(&proposal_id)?;
             print_json(&proposal)?;
+        }
+        EvolveCommand::Followups { json } => {
+            let updates = engine.evaluate_followups()?;
+            let proposals = engine.list();
+            let summary = proposals
+                .iter()
+                .filter(|proposal| proposal.followup.is_some())
+                .map(|proposal| {
+                    let followup = proposal.followup.as_ref().unwrap();
+                    serde_json::json!({
+                        "proposal_id": proposal.id,
+                        "title": proposal.title,
+                        "stage": proposal.stage,
+                        "followup": followup,
+                    })
+                })
+                .collect::<Vec<_>>();
+            if json {
+                print_json(&serde_json::json!({
+                    "updates": updates,
+                    "proposals": summary,
+                }))?;
+            } else {
+                println!("本次复验更新 {} 条", updates.len());
+                for update in &updates {
+                    println!(
+                        "- {} [{}] {}：{}",
+                        update.proposal_id,
+                        update.status.label(),
+                        update.title,
+                        update.summary
+                    );
+                }
+                for item in &summary {
+                    if let Some(followup) = item.get("followup") {
+                        let status = followup
+                            .get("status")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("-");
+                        let summary_text = followup
+                            .get("summary")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("");
+                        println!(
+                            "  · {} [{}] {}：{}",
+                            item.get("proposal_id").and_then(|v| v.as_str()).unwrap_or(""),
+                            status,
+                            item.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                            summary_text
+                        );
+                    }
+                }
+            }
         }
         EvolveCommand::IngestMonitoring { json } => {
             let report = engine.ingest_monitoring()?;
@@ -953,6 +1109,35 @@ mod tests {
                 sub: EvalCommand::Run { json: false }
             })
         );
+        assert_eq!(
+            parse(&args(&["ade", "facts", "--json"])).unwrap(),
+            Some(AdeCommand::Facts { json: true })
+        );
+        match parse(&args(&["ade", "trace", "run-1", "--task", "t1", "--limit", "50", "--json"]))
+            .unwrap()
+            .unwrap()
+        {
+            AdeCommand::Trace {
+                run_id,
+                task_id,
+                limit,
+                json,
+            } => {
+                assert_eq!(run_id, "run-1");
+                assert_eq!(task_id.as_deref(), Some("t1"));
+                assert_eq!(limit, 50);
+                assert!(json);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(matches!(
+            parse(&args(&["ade", "evolve", "followups", "--json"]))
+                .unwrap()
+                .unwrap(),
+            AdeCommand::Evolve {
+                sub: EvolveCommand::Followups { json: true }
+            }
+        ));
     }
 
     #[test]

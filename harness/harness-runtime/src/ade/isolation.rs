@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::eval::{load_corpus, run_corpus, run_shell_command, EvalReport, EvalRunOptions};
 use super::models::now_ms;
+use crate::lha::ContractLock;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsolatedWorktree {
@@ -43,6 +44,18 @@ pub struct GateCommandOutcome {
     pub output_tail: String,
 }
 
+/// AST 公共契约门禁报告（复用 LHA `ContractLock`，覆盖 Rust / TypeScript / TSX）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ContractGateReport {
+    /// 是否实际完成契约比对（基线或候选采集失败时为 false 并在 error 说明）。
+    pub checked: bool,
+    pub compatible: bool,
+    pub removed: Vec<String>,
+    pub changed: Vec<String>,
+    pub added: usize,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct MergeGateReport {
     pub ok: bool,
@@ -52,6 +65,12 @@ pub struct MergeGateReport {
     pub issues: Vec<GateIssue>,
     pub gate_commands: Vec<GateCommandOutcome>,
     pub eval: Option<EvalReport>,
+    /// 同文件多处并发修改经三方合并自动裁决成功的路径。
+    #[serde(default)]
+    pub resolved_overlaps: Vec<String>,
+    /// AST 公共契约锁兼容检查结果。
+    #[serde(default)]
+    pub contracts: Option<ContractGateReport>,
     pub ran_ms: u64,
 }
 
@@ -74,6 +93,8 @@ pub struct MergePatch {
     pub task_id: String,
     pub patch_path: PathBuf,
     pub changed_files: Vec<String>,
+    /// 隔离 worktree 路径：同文件并发修改时读取该任务的最终文件做三方合并。
+    pub worktree_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,15 +314,19 @@ pub fn cleanup_worktree(workspace: &Path, worktree: &IsolatedWorktree) {
     let _ = git_cmd(workspace, &["worktree", "prune"]);
 }
 
-fn apply_patch(workspace: &Path, patch_path: &Path) -> std::result::Result<(), String> {
-    let output = git_cmd(
-        workspace,
-        &[
-            "apply",
-            "--whitespace=nowarn",
-            &patch_path.to_string_lossy(),
-        ],
-    )?;
+fn apply_patch_excluding(
+    workspace: &Path,
+    patch_path: &Path,
+    excludes: &[String],
+) -> std::result::Result<(), String> {
+    let patch_arg = patch_path.to_string_lossy().to_string();
+    let mut args: Vec<String> = vec!["apply".into(), "--whitespace=nowarn".into()];
+    for exclude in excludes {
+        args.push(format!("--exclude={exclude}"));
+    }
+    args.push(patch_arg);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = git_cmd(workspace, &arg_refs)?;
     if output.status.success() {
         Ok(())
     } else {
@@ -309,32 +334,203 @@ fn apply_patch(workspace: &Path, patch_path: &Path) -> std::result::Result<(), S
     }
 }
 
-fn revert_patch(workspace: &Path, patch_path: &Path) -> std::result::Result<(), String> {
-    let output = git_cmd(
-        workspace,
-        &[
-            "apply",
-            "-R",
-            "--whitespace=nowarn",
-            &patch_path.to_string_lossy(),
-        ],
-    )?;
-    if output.status.success() {
-        Ok(())
+fn base_file_content(workspace: &Path, base_commit: &str, file: &str) -> Option<String> {
+    let output = git_cmd(workspace, &["show", &format!("{base_commit}:{file}")]).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// 使用 `git merge-file` 做三方文本合并；仅在无冲突时返回合并内容。
+fn merge_three_way(
+    ours: &str,
+    base: &str,
+    theirs: &str,
+) -> std::result::Result<String, String> {
+    let dir = std::env::temp_dir().join(format!(
+        "ade-merge-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    fs::create_dir_all(&dir).map_err(|e| format!("创建三方合并临时目录失败: {e}"))?;
+    let ours_path = dir.join("ours.txt");
+    let base_path = dir.join("base.txt");
+    let theirs_path = dir.join("theirs.txt");
+    let write_all = |path: &Path, content: &str| -> std::result::Result<(), String> {
+        fs::write(path, content).map_err(|e| format!("写入合并输入失败: {e}"))
+    };
+    let result = (|| {
+        write_all(&ours_path, ours)?;
+        write_all(&base_path, base)?;
+        write_all(&theirs_path, theirs)?;
+        let mut cmd = Command::new("git");
+        cmd.arg("merge-file")
+            .arg("-p")
+            .arg(&ours_path)
+            .arg(&base_path)
+            .arg(&theirs_path);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let output = cmd
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("执行 git merge-file 失败: {e}"))?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        } else if output.status.code().is_some_and(|code| code > 0 && code < 128) {
+            Err(format!(
+                "自动三方合并存在 {} 处冲突",
+                output.status.code().unwrap_or(1)
+            ))
+        } else {
+            Err(format!(
+                "git merge-file 失败: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+/// 把同文件并发改动合并进主工作区：base=基线，ours=当前主工作区，theirs=该任务隔离 worktree 版本。
+fn merge_overlapping_file(
+    workspace: &Path,
+    base_commit: &str,
+    file: &str,
+    patch: &MergePatch,
+) -> std::result::Result<(), String> {
+    let base = base_file_content(workspace, base_commit, file);
+    let ours_path = workspace.join(file);
+    let ours = if ours_path.is_file() {
+        Some(
+            fs::read_to_string(&ours_path)
+                .map_err(|e| format!("读取主工作区文件失败: {e}"))?,
+        )
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+        None
+    };
+    let theirs = match &patch.worktree_path {
+        Some(worktree) => {
+            let path = worktree.join(file);
+            if path.is_file() {
+                Some(
+                    fs::read_to_string(&path)
+                        .map_err(|e| format!("读取隔离版本失败: {e}"))?,
+                )
+            } else {
+                None
+            }
+        }
+        None => {
+            return Err("缺少隔离 worktree 路径，无法自动三方合并".into());
+        }
+    };
+    // 统一按 LF 做三方合并，避免 Windows core.autocrlf 造成整文件行尾差异误判冲突；
+    // 合并结果沿用主工作区既有换行风格。
+    let crlf_style = ours.as_deref().is_some_and(|text| text.contains("\r\n"));
+    let normalize = |text: String| text.replace("\r\n", "\n");
+    let restore = |text: String| {
+        if crlf_style {
+            text.replace('\n', "\r\n")
+        } else {
+            text
+        }
+    };
+    let ours = ours.map(normalize);
+    let base = base.map(normalize);
+    let theirs = theirs.map(normalize);
+    match (ours, base, theirs) {
+        (Some(ours_text), Some(base_text), Some(theirs_text)) => {
+            if ours_text == theirs_text {
+                return Ok(());
+            }
+            let merged = merge_three_way(&ours_text, &base_text, &theirs_text)?;
+            fs::write(&ours_path, restore(merged))
+                .map_err(|e| format!("写回合并结果失败: {e}"))
+        }
+        (None, None, Some(theirs_text)) => {
+            if let Some(parent) = ours_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+            }
+            fs::write(&ours_path, restore(theirs_text))
+                .map_err(|e| format!("写入合并结果失败: {e}"))
+        }
+        (Some(ours_text), None, Some(theirs_text)) => {
+            if ours_text == theirs_text {
+                Ok(())
+            } else {
+                Err("多个任务同时新增同一文件且内容不一致".into())
+            }
+        }
+        (Some(_), Some(_), None) => Err("一方删除文件而另一方修改文件".into()),
+        (Some(_), None, None) => Err("一方新增文件而另一方删除该文件".into()),
+        (None, Some(_), None) => Ok(()),
+        (None, Some(_), Some(theirs_text)) => {
+            if let Some(parent) = ours_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+            }
+            fs::write(&ours_path, restore(theirs_text))
+                .map_err(|e| format!("写入合并结果失败: {e}"))
+        }
+        (None, None, None) => Ok(()),
     }
 }
 
-fn revert_all(workspace: &Path, applied: &[&MergePatch], issues: &mut Vec<GateIssue>) {
-    for patch in applied.iter().rev() {
-        if let Err(error) = revert_patch(workspace, &patch.patch_path) {
-            issues.push(GateIssue {
-                kind: "revert_failed".into(),
-                detail: format!("任务 {} 回滚失败: {error}", patch.task_id),
-            });
+/// 回滚到基线：按“实际已写入的改动文件”恢复，避免触碰用户未跟踪文件。
+fn revert_to_base(
+    workspace: &Path,
+    base_commit: &str,
+    applied_files: &[String],
+    issues: &mut Vec<GateIssue>,
+) {
+    for file in applied_files {
+        if file.ends_with('/') {
+            let dir = workspace.join(file.trim_end_matches('/'));
+            if dir.exists() {
+                let _ = fs::remove_dir_all(&dir);
+            }
+            continue;
+        }
+        let tracked = git_cmd(
+            workspace,
+            &["cat-file", "-e", &format!("{base_commit}:{file}")],
+        )
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+        if tracked {
+            let output = git_cmd(workspace, &["checkout", base_commit, "--", file]);
+            if !output
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+            {
+                issues.push(GateIssue {
+                    kind: "revert_failed".into(),
+                    detail: format!("无法从基线恢复已跟踪文件: {file}"),
+                });
+            }
+        } else {
+            let path = workspace.join(file);
+            if path.is_file() {
+                let _ = fs::remove_file(&path);
+            }
         }
     }
+}
+
+fn contract_gate_enabled() -> bool {
+    std::env::var("HARNESS_ADE_CONTRACT_GATE")
+        .map(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
+        .unwrap_or(true)
 }
 
 /// 执行合并门禁：只有全部检查通过才把补丁保留在主工作区，否则回滚到合并前状态。
@@ -378,29 +574,26 @@ pub async fn run_merge_gate(
         }
     }
 
-    // 2. 写集冲突：不同并行任务修改同一路径直接拒绝，避免静默覆盖。
-    let mut owners: std::collections::BTreeMap<&str, Vec<&str>> =
-        std::collections::BTreeMap::new();
-    for patch in patches {
-        for file in &patch.changed_files {
-            owners.entry(file.as_str()).or_default().push(&patch.task_id);
+    // 2. 应用补丁：首次出现路径普通应用；同文件并发修改尝试 `git apply --3way` 自动裁决，
+    //    无法自动合并时才判定冲突并回滚。
+    let baseline_contracts = if contract_gate_enabled() {
+        match ContractLock::capture(workspace) {
+            Ok(snapshot) => Some(snapshot),
+            Err(error) => {
+                report.contracts = Some(ContractGateReport {
+                    checked: false,
+                    compatible: true,
+                    error: Some(format!("基线契约锁采集失败（跳过强制检查）: {error}")),
+                    ..ContractGateReport::default()
+                });
+                None
+            }
         }
-    }
-    for (file, tasks) in &owners {
-        if tasks.len() > 1 {
-            report.issues.push(GateIssue {
-                kind: "overlap".into(),
-                detail: format!("路径 `{file}` 被多个并行任务同时修改：{}", tasks.join("、")),
-            });
-        }
-    }
-    if !report.issues.is_empty() {
-        report.ran_ms = started.elapsed().as_millis() as u64;
-        return report;
-    }
-
-    // 3. 应用补丁（失败则回滚已应用部分）。
-    let mut applied: Vec<&MergePatch> = Vec::new();
+    } else {
+        None
+    };
+    let mut applied_files: Vec<String> = Vec::new();
+    let mut touched_paths: Vec<String> = Vec::new();
     let mut apply_failed = false;
     for patch in patches {
         if !patch.patch_path.is_file() {
@@ -411,20 +604,119 @@ pub async fn run_merge_gate(
             apply_failed = true;
             break;
         }
-        if let Err(error) = apply_patch(workspace, &patch.patch_path) {
+        let overlaps: Vec<String> = patch
+            .changed_files
+            .iter()
+            .filter(|file| touched_paths.contains(file))
+            .cloned()
+            .collect();
+        let non_overlaps: Vec<String> = patch
+            .changed_files
+            .iter()
+            .filter(|file| !touched_paths.contains(file))
+            .cloned()
+            .collect();
+        // 非重叠文件：整补丁排除重叠文件后普通应用。
+        if !non_overlaps.is_empty() || patch.changed_files.is_empty() {
+            if let Err(error) = apply_patch_excluding(workspace, &patch.patch_path, &overlaps) {
+                report.issues.push(GateIssue {
+                    kind: "apply_conflict".into(),
+                    detail: format!("任务 {} 补丁应用冲突: {error}", patch.task_id),
+                });
+                apply_failed = true;
+                break;
+            }
+            for file in &non_overlaps {
+                if !applied_files.contains(file) {
+                    applied_files.push(file.clone());
+                }
+            }
+        }
+        // 重叠文件：逐文件三方合并自动裁决，无法自动合并且产生冲突才失败。
+        let mut overlap_failure: Option<(String, String)> = None;
+        for file in &overlaps {
+            match merge_overlapping_file(workspace, base_commit, file, patch) {
+                Ok(()) => {
+                    if !applied_files.contains(file) {
+                        applied_files.push(file.clone());
+                    }
+                    if !report.resolved_overlaps.contains(file) {
+                        report.resolved_overlaps.push(file.clone());
+                    }
+                }
+                Err(error) => {
+                    overlap_failure = Some((file.clone(), error));
+                    break;
+                }
+            }
+        }
+        if let Some((file, error)) = overlap_failure {
             report.issues.push(GateIssue {
-                kind: "apply_conflict".into(),
-                detail: format!("任务 {} 补丁应用冲突: {error}", patch.task_id),
+                kind: "overlap_conflict".into(),
+                detail: format!(
+                    "任务 {} 与既有改动在路径 `{file}` 上自动合并失败: {error}",
+                    patch.task_id
+                ),
             });
             apply_failed = true;
             break;
         }
-        applied.push(patch);
+        for file in &patch.changed_files {
+            if !touched_paths.contains(file) {
+                touched_paths.push(file.clone());
+            }
+        }
     }
     if apply_failed {
-        revert_all(workspace, &applied, &mut report.issues);
+        revert_to_base(workspace, base_commit, &applied_files, &mut report.issues);
         report.ran_ms = started.elapsed().as_millis() as u64;
         return report;
+    }
+
+    // 3. AST 公共契约锁：阻止删除/变更既有公共签名（编译与测试门禁仍为最终裁决）。
+    if let Some(baseline) = baseline_contracts {
+        match ContractLock::capture(workspace) {
+            Ok(candidate) => {
+                let diff = ContractLock::compare(&baseline, &candidate);
+                let compatible = diff.compatible();
+                report.contracts = Some(ContractGateReport {
+                    checked: true,
+                    compatible,
+                    removed: diff.removed.clone(),
+                    changed: diff.changed.clone(),
+                    added: diff.added.len(),
+                    error: None,
+                });
+                if !compatible {
+                    report.issues.push(GateIssue {
+                        kind: "contract_break".into(),
+                        detail: format!(
+                            "公共契约破坏：移除 [{}]、签名变更 [{}]",
+                            diff.removed.join("、"),
+                            diff.changed.join("、")
+                        ),
+                    });
+                    revert_to_base(workspace, base_commit, &applied_files, &mut report.issues);
+                    report.ran_ms = started.elapsed().as_millis() as u64;
+                    return report;
+                }
+            }
+            Err(error) => {
+                report.contracts = Some(ContractGateReport {
+                    checked: true,
+                    compatible: false,
+                    error: Some(error.to_string()),
+                    ..ContractGateReport::default()
+                });
+                report.issues.push(GateIssue {
+                    kind: "contract_capture_failed".into(),
+                    detail: format!("候选契约锁采集失败（可能引入语法错误）: {error}"),
+                });
+                revert_to_base(workspace, base_commit, &applied_files, &mut report.issues);
+                report.ran_ms = started.elapsed().as_millis() as u64;
+                return report;
+            }
+        }
     }
 
     // 4. 合并门禁验证命令。
@@ -446,7 +738,7 @@ pub async fn run_merge_gate(
                 kind: "gate_command_failed".into(),
                 detail: format!("门禁命令失败（exit={:?}）：{command}", outcome.exit_code),
             });
-            revert_all(workspace, &applied, &mut report.issues);
+            revert_to_base(workspace, base_commit, &applied_files, &mut report.issues);
             report.ran_ms = started.elapsed().as_millis() as u64;
             return report;
         }
@@ -470,7 +762,7 @@ pub async fn run_merge_gate(
                             .unwrap_or_else(|| eval.summary()),
                     });
                     report.eval = Some(eval);
-                    revert_all(workspace, &applied, &mut report.issues);
+                    revert_to_base(workspace, base_commit, &applied_files, &mut report.issues);
                     report.ran_ms = started.elapsed().as_millis() as u64;
                     return report;
                 }
@@ -480,7 +772,7 @@ pub async fn run_merge_gate(
                     kind: "eval_failed".into(),
                     detail: "评测语料为空".into(),
                 });
-                revert_all(workspace, &applied, &mut report.issues);
+                revert_to_base(workspace, base_commit, &applied_files, &mut report.issues);
                 report.ran_ms = started.elapsed().as_millis() as u64;
                 return report;
             }
@@ -490,7 +782,7 @@ pub async fn run_merge_gate(
                 kind: "eval_failed".into(),
                 detail: format!("评测语料加载失败: {error}"),
             });
-            revert_all(workspace, &applied, &mut report.issues);
+            revert_to_base(workspace, base_commit, &applied_files, &mut report.issues);
             report.ran_ms = started.elapsed().as_millis() as u64;
             return report;
         }
@@ -588,11 +880,13 @@ mod tests {
                 task_id: "t1".into(),
                 patch_path: p1,
                 changed_files: c1.changed_files,
+                worktree_path: Some(PathBuf::from(&wt1.path)),
             },
             MergePatch {
                 task_id: "t2".into(),
                 patch_path: p2,
                 changed_files: c2.changed_files,
+                worktree_path: Some(PathBuf::from(&wt2.path)),
             },
         ];
         let options = EvalRunOptions::default();
@@ -621,16 +915,21 @@ mod tests {
                 task_id: "t1".into(),
                 patch_path: p3,
                 changed_files: c3.changed_files,
+                worktree_path: Some(PathBuf::from(&wt3.path)),
             },
             MergePatch {
                 task_id: "t2".into(),
                 patch_path: p4,
                 changed_files: c4.changed_files,
+                worktree_path: Some(PathBuf::from(&wt4.path)),
             },
         ];
         let report = run_merge_gate(dir.path(), &base2, &conflict, &[], &options).await;
         assert!(!report.ok);
-        assert!(report.issues.iter().any(|issue| issue.kind == "overlap"));
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue.kind == "overlap_conflict"));
         assert!(!dir.path().join("same.txt").exists());
         cleanup_worktree(dir.path(), &wt3);
         cleanup_worktree(dir.path(), &wt4);
@@ -660,6 +959,7 @@ mod tests {
             task_id: "t1".into(),
             patch_path,
             changed_files: change.changed_files,
+            worktree_path: Some(PathBuf::from(&wt.path)),
         }];
         let report = run_merge_gate(
             dir.path(),
@@ -676,4 +976,144 @@ mod tests {
         assert!(!dir.path().join("new.txt").exists());
         cleanup_worktree(dir.path(), &wt);
     }
+    #[tokio::test]
+    async fn merge_gate_auto_resolves_same_file_disjoint_edits() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        git_ok(dir.path(), &["init"]);
+        let base_lines: Vec<String> = (1..=24)
+            .map(|n| format!("line {n:02}"))
+            .collect();
+        fs::write(dir.path().join("note.txt"), base_lines.join("\n") + "\n").unwrap();
+        git_ok(dir.path(), &["add", "."]);
+        git_ok(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        let base = head_commit(dir.path()).unwrap();
+        let wt1 = create_worktree(dir.path(), "run-auto", "t1").unwrap();
+        let wt2 = create_worktree(dir.path(), "run-auto", "t2").unwrap();
+        let wt1_content = fs::read_to_string(Path::new(&wt1.path).join("note.txt"))
+            .unwrap()
+            .replacen("line 02", "line 02 CHANGED BY T1", 1);
+        fs::write(Path::new(&wt1.path).join("note.txt"), wt1_content).unwrap();
+        let wt2_content = fs::read_to_string(Path::new(&wt2.path).join("note.txt"))
+            .unwrap()
+            .replacen("line 23", "line 23 CHANGED BY T2", 1);
+        fs::write(Path::new(&wt2.path).join("note.txt"), wt2_content).unwrap();
+        let c1 = capture_worktree_change(&wt1).unwrap();
+        let c2 = capture_worktree_change(&wt2).unwrap();
+        let p1 = dir.path().join(".harness/patches/auto-t1.patch");
+        let p2 = dir.path().join(".harness/patches/auto-t2.patch");
+        fs::create_dir_all(p1.parent().unwrap()).unwrap();
+        fs::write(&p1, c1.patch.unwrap()).unwrap();
+        fs::write(&p2, c2.patch.unwrap()).unwrap();
+        let patches = vec![
+            MergePatch {
+                task_id: "t1".into(),
+                patch_path: p1,
+                changed_files: c1.changed_files,
+                worktree_path: Some(PathBuf::from(&wt1.path)),
+            },
+            MergePatch {
+                task_id: "t2".into(),
+                patch_path: p2,
+                changed_files: c2.changed_files,
+                worktree_path: Some(PathBuf::from(&wt2.path)),
+            },
+        ];
+        let report = run_merge_gate(
+            dir.path(),
+            &base,
+            &patches,
+            &[],
+            &EvalRunOptions::default(),
+        )
+        .await;
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.resolved_overlaps, vec!["note.txt"]);
+        let merged = fs::read_to_string(dir.path().join("note.txt")).unwrap();
+        assert!(merged.contains("CHANGED BY T1"));
+        assert!(merged.contains("CHANGED BY T2"));
+        assert!(report.contracts.as_ref().is_some_and(|c| c.checked && c.compatible));
+        cleanup_worktree(dir.path(), &wt1);
+        cleanup_worktree(dir.path(), &wt2);
+    }
+
+    #[tokio::test]
+    async fn merge_gate_contract_lock_blocks_public_signature_break() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        git_ok(dir.path(), &["init"]);
+        fs::write(
+            dir.path().join("api.rs"),
+            "pub fn value(input: u8) -> u8 { input + 1 }\n",
+        )
+        .unwrap();
+        git_ok(dir.path(), &["add", "."]);
+        git_ok(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        let base = head_commit(dir.path()).unwrap();
+        let wt = create_worktree(dir.path(), "run-contract", "t1").unwrap();
+        fs::write(
+            Path::new(&wt.path).join("api.rs"),
+            "pub fn value(input: u16) -> u16 { input + 1 }\n",
+        )
+        .unwrap();
+        let change = capture_worktree_change(&wt).unwrap();
+        let patch_path = dir.path().join(".harness/patches/contract.patch");
+        fs::create_dir_all(patch_path.parent().unwrap()).unwrap();
+        fs::write(&patch_path, change.patch.unwrap()).unwrap();
+        let patches = vec![MergePatch {
+            task_id: "t1".into(),
+            patch_path,
+            changed_files: change.changed_files,
+            worktree_path: Some(PathBuf::from(&wt.path)),
+        }];
+        let report = run_merge_gate(
+            dir.path(),
+            &base,
+            &patches,
+            &[],
+            &EvalRunOptions::default(),
+        )
+        .await;
+        assert!(!report.ok, "{report:?}");
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue.kind == "contract_break"));
+        let contracts = report.contracts.as_ref().expect("contract report");
+        assert!(contracts.checked && !contracts.compatible);
+        assert!(!contracts.changed.is_empty());
+        // 回滚到基线
+        assert_eq!(
+            fs::read_to_string(dir.path().join("api.rs")).unwrap().trim(),
+            "pub fn value(input: u8) -> u8 { input + 1 }"
+        );
+        cleanup_worktree(dir.path(), &wt);
+    }
+
 }

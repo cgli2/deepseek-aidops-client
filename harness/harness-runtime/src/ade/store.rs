@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use harness_core::error::{Error, Result};
 
-use super::models::{ADE_DIR_REL, AdeRun, ContextBundle, TraceRecord};
+use super::models::{ADE_DIR_REL, AdeRun, ContextBundle, McpResourceRef, TraceRecord};
 
 #[derive(Debug, Clone)]
 pub struct AdeStore {
@@ -78,6 +78,19 @@ impl AdeStore {
         let dir = self.ensure_run_dir(run_id)?;
         let path = dir.join("context.md");
         atomic_write(&path, render_context(bundle).as_bytes())?;
+        Ok(path)
+    }
+
+    /// 写入本次运行拉取的完整 MCP 资源（提示词只放摘录，这里保存全文供引用）。
+    pub fn write_mcp_resources(
+        &self,
+        run_id: &str,
+        resources: &[McpResourceRef],
+    ) -> Result<PathBuf> {
+        let dir = self.ensure_run_dir(run_id)?;
+        let path = dir.join("mcp-resources.json");
+        let bytes = serde_json::to_vec_pretty(resources).map_err(Error::Serde)?;
+        atomic_write(&path, &bytes)?;
         Ok(path)
     }
 
@@ -174,6 +187,24 @@ pub fn render_context(bundle: &ContextBundle) -> String {
         out.push_str("## 产物清单\n\n");
         for artifact in &bundle.artifacts {
             out.push_str(&format!("- {artifact}\n"));
+        }
+        out.push('\n');
+    }
+    if !bundle.mcp_resources.is_empty() {
+        out.push_str("## MCP 资源（全文见 mcp-resources.json）\n\n");
+        for resource in &bundle.mcp_resources {
+            let excerpt: String = resource.excerpt.chars().take(1200).collect();
+            out.push_str(&format!(
+                "### [{}] {}（{}）\n\n{}\n\n",
+                resource.server,
+                if resource.name.is_empty() {
+                    &resource.uri
+                } else {
+                    &resource.name
+                },
+                resource.uri,
+                excerpt
+            ));
         }
     }
     out
@@ -290,6 +321,7 @@ mod tests {
                 changed_files: vec!["src/main.rs".into()],
             }],
             artifacts: vec!["src/main.rs".into()],
+            mcp_resources: vec![],
         };
         let md = render_context(&bundle);
         assert!(md.contains("交付经验"));

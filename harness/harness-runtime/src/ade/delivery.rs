@@ -11,6 +11,143 @@ use harness_capability::agent_runtime::AgentRole;
 
 use super::models::*;
 
+const MAX_REVIEW_UNITS: usize = 80;
+const MAX_HUNKS_PER_FILE: usize = 10;
+const MAX_HUNK_LINES: usize = 120;
+
+#[derive(Debug, Clone)]
+struct ParsedHunk {
+    header: String,
+    old_start: u32,
+    new_start: u32,
+    lines: Vec<DiffLine>,
+    added: usize,
+    removed: usize,
+    truncated: bool,
+}
+
+fn parse_hunk_range(token: &str, sign: char) -> u32 {
+    token
+        .strip_prefix(sign)
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+/// 解析 unified diff 为 hunk 列表（用于生成 hunk 级最小审查单元）。
+fn parse_diff_hunks(diff: &str) -> Vec<ParsedHunk> {
+    let mut hunks: Vec<ParsedHunk> = Vec::new();
+    let mut current: Option<ParsedHunk> = None;
+    for line in diff.lines() {
+        if line.starts_with("@@") {
+            if let Some(hunk) = current.take() {
+                hunks.push(hunk);
+            }
+            let mut old_start = 0;
+            let mut new_start = 0;
+            for token in line.split_whitespace() {
+                if token.starts_with('-') {
+                    old_start = parse_hunk_range(token, '-');
+                } else if token.starts_with('+') {
+                    new_start = parse_hunk_range(token, '+');
+                }
+            }
+            current = Some(ParsedHunk {
+                header: line.to_string(),
+                old_start,
+                new_start,
+                lines: Vec::new(),
+                added: 0,
+                removed: 0,
+                truncated: false,
+            });
+            continue;
+        }
+        let Some(hunk) = current.as_mut() else {
+            continue;
+        };
+        if line.starts_with("diff --git ") || line.starts_with("index ") {
+            if let Some(done) = current.take() {
+                hunks.push(done);
+            }
+            continue;
+        }
+        if line.starts_with('\\') {
+            continue;
+        }
+        let (kind, text) = if let Some(rest) = line.strip_prefix('+') {
+            (DiffLineKind::Added, rest)
+        } else if let Some(rest) = line.strip_prefix('-') {
+            (DiffLineKind::Removed, rest)
+        } else if let Some(rest) = line.strip_prefix(' ') {
+            (DiffLineKind::Context, rest)
+        } else if line.is_empty() {
+            (DiffLineKind::Context, "")
+        } else {
+            continue;
+        };
+        match kind {
+            DiffLineKind::Added => hunk.added += 1,
+            DiffLineKind::Removed => hunk.removed += 1,
+            DiffLineKind::Context => {}
+        }
+        if hunk.lines.len() < MAX_HUNK_LINES {
+            hunk.lines.push(DiffLine {
+                kind,
+                text: text.to_string(),
+            });
+        } else {
+            hunk.truncated = true;
+        }
+    }
+    if let Some(hunk) = current.take() {
+        hunks.push(hunk);
+    }
+    hunks
+}
+
+fn synthetic_new_file_hunk(file: &str, content: &str) -> ReviewHunk {
+    let all_lines: Vec<&str> = content.lines().collect();
+    let total = all_lines.len();
+    let truncated = total > MAX_HUNK_LINES;
+    let lines: Vec<DiffLine> = all_lines
+        .iter()
+        .take(MAX_HUNK_LINES)
+        .map(|line| DiffLine {
+            kind: DiffLineKind::Added,
+            text: (*line).to_string(),
+        })
+        .collect();
+    ReviewHunk {
+        file: file.to_string(),
+        header: format!("@@ -0,0 +1,{total} @@"),
+        old_start: 0,
+        new_start: 1,
+        lines,
+        truncated,
+    }
+}
+
+fn render_hunk_text(hunk: &ReviewHunk) -> String {
+    let mut out = String::new();
+    out.push_str(&hunk.header);
+    out.push('\n');
+    for line in &hunk.lines {
+        let prefix = match line.kind {
+            DiffLineKind::Added => '+',
+            DiffLineKind::Removed => '-',
+            DiffLineKind::Context => ' ',
+        };
+        out.push(prefix);
+        out.push_str(&line.text);
+        out.push('\n');
+    }
+    if hunk.truncated {
+        out.push_str("…（hunk 行数过多，已截断，完整 diff 见 trace 与 git diff）\n");
+    }
+    out
+}
+
 /// 当前工作区变更指纹：路径 → 内容哈希（仅 git 可见的改动，忽略编排自身目录）。
 /// 非 git 工作区退化为有界目录扫描，保证无 git 时也能核算真实改动。
 pub fn snapshot_changes(workspace: &Path) -> BTreeMap<String, String> {
@@ -128,6 +265,21 @@ pub fn git_diff_excerpt(workspace: &Path, file: &str, max_chars: usize) -> Strin
     "（无法读取改动内容）".into()
 }
 
+fn git_diff_raw(workspace: &Path, file: &str) -> Option<String> {
+    let path = if file.ends_with('/') {
+        file.trim_end_matches('/')
+    } else {
+        file
+    };
+    let diff = run_git(workspace, &["diff", "HEAD", "--no-color", "--", path])?;
+    let trimmed = diff.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(diff)
+    }
+}
+
 pub fn build_delivery(
     workspace: &Path,
     run_id: &str,
@@ -151,24 +303,9 @@ pub fn build_delivery(
     all_changed.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut unit_idx = 0usize;
+    let mut overflow_units = 0usize;
     for (file, agent, task_id) in &all_changed {
-        if unit_idx >= 60 {
-            units.push(make_unit(
-                &mut unit_idx,
-                format!("其余改动文件（{} 个）", all_changed.len() - 60),
-                ReviewUnitKind::Summary,
-                "改动文件数量较多，已折叠其余文件；请通过执行痕迹查看完整清单。".into(),
-                all_changed[60..].iter().map(|(f, _, _)| f.clone()).collect(),
-                vec![],
-                RiskLevel::Medium,
-                None,
-                None,
-            ));
-            break;
-        }
-        let diff = git_diff_excerpt(workspace, file, 2600);
-        let risk = classify_file_risk(file, &diff);
-        let evidence = work_order
+        let evidence: Vec<String> = work_order
             .tasks
             .iter()
             .filter(|t| t.changed_files.iter().any(|f| f == file))
@@ -179,16 +316,108 @@ pub fn build_delivery(
                     .map(|s| format!("任务 {}（{}）：{}", t.id, t.role.label(), truncate(s.trim(), 240)))
             })
             .collect();
+        // 优先按 diff hunk 切分最小审查单元；无 hunk 时回退文件级。
+        let mut hunks: Vec<ReviewHunk> = Vec::new();
+        if let Some(raw_diff) = git_diff_raw(workspace, file) {
+            for parsed in parse_diff_hunks(&raw_diff) {
+                hunks.push(ReviewHunk {
+                    file: file.clone(),
+                    header: parsed.header,
+                    old_start: parsed.old_start,
+                    new_start: parsed.new_start,
+                    lines: parsed.lines,
+                    truncated: parsed.truncated,
+                });
+            }
+        }
+        if hunks.is_empty() {
+            let path = if file.ends_with('/') {
+                file.trim_end_matches('/')
+            } else {
+                file
+            };
+            if let Ok(content) = std::fs::read_to_string(workspace.join(path)) {
+                if !content.trim().is_empty() {
+                    hunks.push(synthetic_new_file_hunk(file, &content));
+                }
+            }
+        }
+        if hunks.is_empty() {
+            let diff = git_diff_excerpt(workspace, file, 2600);
+            let risk = classify_file_risk(file, &diff);
+            if units.len() >= MAX_REVIEW_UNITS {
+                overflow_units += 1;
+                continue;
+            }
+            units.push(make_unit(
+                &mut unit_idx,
+                format!("文件改动：{file}"),
+                ReviewUnitKind::FileDiff,
+                diff,
+                vec![file.clone()],
+                evidence,
+                risk,
+                agent.clone(),
+                task_id.clone(),
+            ));
+            continue;
+        }
+        let total_hunks = hunks.len();
+        for (index, hunk) in hunks.into_iter().take(MAX_HUNKS_PER_FILE).enumerate() {
+            if units.len() >= MAX_REVIEW_UNITS {
+                overflow_units += 1;
+                continue;
+            }
+            let hunk_text = render_hunk_text(&hunk);
+            let risk = classify_file_risk(file, &hunk_text);
+            let mut unit = make_unit(
+                &mut unit_idx,
+                format!("文件改动：{file} · Hunk #{}（{}）", index + 1, hunk.header),
+                ReviewUnitKind::FileDiff,
+                truncate(&hunk_text, 2400),
+                vec![file.clone()],
+                evidence.clone(),
+                risk,
+                agent.clone(),
+                task_id.clone(),
+            );
+            unit.hunk = Some(hunk);
+            units.push(unit);
+        }
+        if total_hunks > MAX_HUNKS_PER_FILE {
+            if units.len() >= MAX_REVIEW_UNITS {
+                overflow_units += 1;
+            } else {
+                units.push(make_unit(
+                    &mut unit_idx,
+                    format!(
+                        "文件改动：{file} · 其余 {} 个 hunk 聚合",
+                        total_hunks - MAX_HUNKS_PER_FILE
+                    ),
+                    ReviewUnitKind::Summary,
+                    format!(
+                        "该文件共有 {total_hunks} 个 hunk，前 {MAX_HUNKS_PER_FILE} 个已逐 hunk 展示，其余通过 git diff 与执行痕迹查看。"
+                    ),
+                    vec![file.clone()],
+                    evidence,
+                    classify_file_risk(file, ""),
+                    agent.clone(),
+                    task_id.clone(),
+                ));
+            }
+        }
+    }
+    if overflow_units > 0 {
         units.push(make_unit(
             &mut unit_idx,
-            format!("文件改动：{file}"),
-            ReviewUnitKind::FileDiff,
-            diff,
-            vec![file.clone()],
-            evidence,
-            risk,
-            agent.clone(),
-            task_id.clone(),
+            format!("其余审查单元已聚合（{overflow_units} 个）"),
+            ReviewUnitKind::Summary,
+            "审查单元数量超过上限，已折叠其余 hunk/文件；请通过完整 diff 与执行痕迹查看。".into(),
+            vec![],
+            vec![],
+            RiskLevel::Medium,
+            None,
+            None,
         ));
     }
 
@@ -404,6 +633,7 @@ fn make_unit(
         agent,
         task_id,
         decision: ReviewDecision::Pending,
+        hunk: None,
     }
 }
 
@@ -600,4 +830,32 @@ mod tests {
         }
         assert_eq!(run.status, RunStatus::Completed);
     }
+    #[test]
+    fn parse_diff_hunks_splits_headers_and_lines() {
+        let diff = "diff --git a/a.txt b/a.txt\nindex 111..222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n line1\n-old\n+new\n line3\n@@ -10,2 +10,2 @@\n line10\n-old10\n+new10\n";
+        let hunks = parse_diff_hunks(diff);
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0].old_start, 1);
+        assert_eq!(hunks[0].new_start, 1);
+        assert_eq!(hunks[0].lines.len(), 4);
+        assert!(hunks[0]
+            .lines
+            .iter()
+            .any(|line| line.kind == DiffLineKind::Added && line.text == "new"));
+        assert_eq!(hunks[1].old_start, 10);
+    }
+
+    #[test]
+    fn new_file_hunk_is_added_lines() {
+        let hunk = synthetic_new_file_hunk("src/new.rs", "pub fn a() {}\npub fn b() {}\n");
+        assert_eq!(hunk.old_start, 0);
+        assert_eq!(hunk.new_start, 1);
+        assert_eq!(hunk.lines.len(), 2);
+        assert!(hunk
+            .lines
+            .iter()
+            .all(|line| line.kind == DiffLineKind::Added));
+        assert!(hunk.header.contains("+1,2"));
+    }
+
 }

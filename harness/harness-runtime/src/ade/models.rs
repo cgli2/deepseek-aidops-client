@@ -154,6 +154,33 @@ pub struct SharedFact {
     pub source_task: String,
 }
 
+/// 跨运行共享事实记录（持久化到 `.harness/ade/shared/facts.json`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedFactRecord {
+    pub key: String,
+    pub value: String,
+    pub source_run: String,
+    #[serde(default)]
+    pub source_task: Option<String>,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+}
+
+/// MCP 资源引用：提示词只放摘录，完整内容落运行目录 `mcp-resources.json`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpResourceRef {
+    pub server: String,
+    pub uri: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub mime_type: String,
+    pub excerpt: String,
+    pub chars: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffNote {
     pub from_task: String,
@@ -172,6 +199,9 @@ pub struct ContextBundle {
     pub shared_facts: Vec<SharedFact>,
     pub handoff_notes: Vec<HandoffNote>,
     pub artifacts: Vec<String>,
+    /// MCP 资源摘录（跨运行/外部知识共享）。
+    #[serde(default)]
+    pub mcp_resources: Vec<McpResourceRef>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +334,33 @@ impl ReviewDecision {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffLineKind {
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub text: String,
+}
+
+/// 单个 diff hunk 的结构化视图（供前端彩色渲染与精确定位）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewHunk {
+    pub file: String,
+    pub header: String,
+    pub old_start: u32,
+    pub new_start: u32,
+    #[serde(default)]
+    pub lines: Vec<DiffLine>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
 /// 最小化可视审查单元：人只看这个列表做验收。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewUnit {
@@ -322,6 +379,9 @@ pub struct ReviewUnit {
     #[serde(default)]
     pub task_id: Option<String>,
     pub decision: ReviewDecision,
+    /// hunk 级审查单元的结构化 diff（文件级回退单元为空）。
+    #[serde(default)]
+    pub hunk: Option<ReviewHunk>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

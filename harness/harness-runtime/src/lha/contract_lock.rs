@@ -131,7 +131,15 @@ fn collect_sources(directory: &Path, output: &mut Vec<PathBuf>) -> Result<(), Co
             let name = entry.file_name();
             if !matches!(
                 name.to_str(),
-                Some(".git" | "target" | "node_modules" | "dist")
+                Some(
+                    ".git"
+                        | "target"
+                        | "node_modules"
+                        | "dist"
+                        | ".harness"
+                        | ".harness-memory"
+                        | "ab-runs"
+                )
             ) {
                 collect_sources(&path, output)?;
             }

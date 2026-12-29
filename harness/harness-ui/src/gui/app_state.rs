@@ -55,6 +55,8 @@ pub(super) struct AppState {
     pub(super) ade_proposal_note: String,
     /// ADE 默认权限档位（read_only / workspace_write / full_access）。
     pub(super) ade_permission: String,
+    /// ADE 执行痕迹窗口：Some((run_id, task_id 过滤)) 时显示。
+    pub(super) ade_trace: Option<(String, Option<String>)>,
     pub(super) ade_loaded_project: String,
     pub(super) ade_rx:
         Option<std::sync::mpsc::Receiver<std::result::Result<String, String>>>,
@@ -371,6 +373,7 @@ impl AppState {
             ade_evolution: Vec::new(),
             ade_proposal_note: String::new(),
             ade_permission: "workspace_write".into(),
+            ade_trace: None,
             ade_loaded_project: String::new(),
             ade_rx: None,
             note: String::new(),

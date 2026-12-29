@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 use harness_capability::agent_runtime::{AgentPermissionMode, AgentPermissionPolicy};
 use harness_runtime::ade::{
-    load_corpus, run_corpus, AdeOrchestrator, AdeRun, AdeStore, EvalRunOptions, EvolutionEngine,
-    EvolutionPatchFile, EvolutionStage, EvolutionTarget, ReviewDecision, ReviewVerdict, RunStatus,
-    TaskState,
+    load_corpus, run_corpus, AdeOrchestrator, AdeRun, AdeStore, DiffLineKind, EvalRunOptions,
+    EvolutionEngine, EvolutionPatchFile, EvolutionStage, EvolutionTarget, FollowUpStatus,
+    ReviewDecision, ReviewVerdict, RunStatus, TaskState,
 };
 
 use super::fonts::{FONT_BODY, FONT_CAPTION, FONT_CODE, FONT_SECONDARY, FONT_TITLE, FONT_UI};
@@ -28,6 +28,7 @@ enum AdeAction {
     NewSelfProposal { note: String },
     IngestMonitoring,
     RunEval,
+    EvaluateFollowups,
     RefreshAgents,
 }
 
@@ -103,8 +104,71 @@ pub(super) fn show(state: &mut AppState, ctx: &egui::Context, pal: Palette) {
     if !open {
         state.ade_open = false;
     }
+    show_trace_window(state, ctx, pal);
     for action in actions {
         run_action(state, action);
+    }
+}
+
+fn show_trace_window(state: &mut AppState, ctx: &egui::Context, pal: Palette) {
+    let Some((run_id, task_id)) = state.ade_trace.clone() else {
+        return;
+    };
+    let store = AdeStore::new(PathBuf::from(&state.active_project));
+    let mut records = store.read_trace(&run_id);
+    if let Some(task) = task_id.as_deref() {
+        records.retain(|record| record.task_id.as_deref() == Some(task));
+    }
+    if records.len() > 200 {
+        records = records.split_off(records.len() - 200);
+    }
+    let mut open = true;
+    egui::Window::new(format!(
+        "执行痕迹 · {} · {}",
+        run_id,
+        task_id.as_deref().unwrap_or("全部任务")
+    ))
+    .id(egui::Id::new("ade-trace-window"))
+    .open(&mut open)
+    .default_size([760.0, 460.0])
+    .resizable(true)
+    .show(ctx, |ui| {
+        ui.label(
+            egui::RichText::new(format!(
+                "共 {} 条记录（完整文件：.harness/ade/runs/{run_id}/trace.jsonl）",
+                records.len()
+            ))
+            .size(FONT_SECONDARY)
+            .color(pal.dim),
+        );
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt("ade-trace-scroll")
+            .show(ui, |ui| {
+                for record in &records {
+                    let detail = serde_json::to_string(&record.detail).unwrap_or_default();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "#{} [{}] task={} runtime={} {}",
+                            record.seq,
+                            record.kind,
+                            record.task_id.as_deref().unwrap_or("-"),
+                            record.runtime_id.as_deref().unwrap_or("-"),
+                            truncate_chars(&detail, 360)
+                        ))
+                        .monospace()
+                        .size(FONT_CAPTION)
+                        .color(match record.kind.as_str() {
+                            "task_failed" | "merge_gate" => pal.err_text,
+                            "task_dispatched" | "task_finished" => pal.accent,
+                            _ => pal.text,
+                        }),
+                    );
+                }
+            });
+    });
+    if !open {
+        state.ade_trace = None;
     }
 }
 
@@ -397,6 +461,9 @@ fn show_run(state: &mut AppState, ui: &mut egui::Ui, pal: &Palette, actions: &mu
                         .color(pal.warn),
                 );
             }
+            if ui.small_button("痕迹").clicked() {
+                state.ade_trace = Some((run.run_id.clone(), Some(task.id.clone())));
+            }
         });
         if let Some(summary) = task
             .summary
@@ -412,12 +479,36 @@ fn show_run(state: &mut AppState, ui: &mut egui::Ui, pal: &Palette, actions: &mu
         }
     }
     if let Some(gate) = &run.merge_gate {
+        let contracts = gate
+            .contracts
+            .as_ref()
+            .map(|contracts| {
+                if !contracts.checked {
+                    format!("，契约锁未检查（{}）", contracts.error.clone().unwrap_or_default())
+                } else if contracts.compatible {
+                    format!("，契约锁兼容（新增 {}）", contracts.added)
+                } else {
+                    format!(
+                        "，契约锁破坏（移除 {} / 变更 {}）",
+                        contracts.removed.len(),
+                        contracts.changed.len()
+                    )
+                }
+            })
+            .unwrap_or_default();
+        let resolved = if gate.resolved_overlaps.is_empty() {
+            String::new()
+        } else {
+            format!("，自动合并同文件：{}", gate.resolved_overlaps.join("、"))
+        };
         ui.label(
             egui::RichText::new(format!(
-                "并行合并门禁：{}（合并任务 {} 个，问题 {} 个{}）",
+                "并行合并门禁：{}（合并任务 {} 个，问题 {} 个{}{}{}）",
                 if gate.ok { "通过" } else { "失败" },
                 gate.merged_tasks.len(),
                 gate.issues.len(),
+                contracts,
+                resolved,
                 gate.eval
                     .as_ref()
                     .map(|eval| format!("，{}", eval.summary()))
@@ -531,18 +622,57 @@ fn show_run(state: &mut AppState, ui: &mut egui::Ui, pal: &Palette, actions: &mu
                                 );
                             }
                         }
+                        if ui.small_button("查看痕迹").clicked() {
+                            state.ade_trace = Some((run.run_id.clone(), unit.task_id.clone()));
+                        }
                     });
-                    egui::ScrollArea::vertical()
-                        .id_salt(format!("ade-unit-{}", unit.id))
-                        .max_height(170.0)
-                        .show(ui, |ui| {
+                    if let Some(hunk) = &unit.hunk {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                egui::RichText::new(&unit.summary)
+                                egui::RichText::new(&hunk.header)
                                     .monospace()
-                                    .size(FONT_CODE)
-                                    .color(pal.text),
+                                    .size(FONT_CAPTION)
+                                    .color(pal.accent),
                             );
+                            if hunk.truncated {
+                                ui.label(
+                                    egui::RichText::new("hunk 已截断，完整内容见痕迹/git diff")
+                                        .size(FONT_CAPTION)
+                                        .color(pal.warn),
+                                );
+                            }
                         });
+                        egui::ScrollArea::vertical()
+                            .id_salt(format!("ade-unit-hunk-{}", unit.id))
+                            .max_height(200.0)
+                            .show(ui, |ui| {
+                                for line in &hunk.lines {
+                                    let (prefix, color) = match line.kind {
+                                        DiffLineKind::Added => ("+", pal.success),
+                                        DiffLineKind::Removed => ("-", pal.err_text),
+                                        DiffLineKind::Context => (" ", pal.text),
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(format!("{prefix}{}", line.text))
+                                            .monospace()
+                                            .size(FONT_CODE)
+                                            .color(color),
+                                    );
+                                }
+                            });
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt(format!("ade-unit-{}", unit.id))
+                            .max_height(170.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(&unit.summary)
+                                        .monospace()
+                                        .size(FONT_CODE)
+                                        .color(pal.text),
+                                );
+                            });
+                    }
                     for evidence in &unit.evidence {
                         ui.label(
                             egui::RichText::new(format!("证据：{evidence}"))
@@ -764,6 +894,13 @@ fn show_evolution(
         {
             actions.push(AdeAction::RunEval);
         }
+        if ui
+            .add_enabled(!state.ade_busy, egui::Button::new("复验检查"))
+            .on_hover_text("对比已应用提案应用后的监控事件窗口，更新改善/未改善结论")
+            .clicked()
+        {
+            actions.push(AdeAction::EvaluateFollowups);
+        }
     });
     ui.add_space(8.0);
     if state.ade_evolution.is_empty() {
@@ -868,6 +1005,38 @@ fn show_evolution(
                         .size(FONT_SECONDARY)
                         .color(pal.success),
                     );
+                }
+                if let Some(followup) = &proposal.followup {
+                    let color = match followup.status {
+                        FollowUpStatus::Improved => pal.success,
+                        FollowUpStatus::NotImproved => pal.err_text,
+                        FollowUpStatus::Pending => pal.warn,
+                        FollowUpStatus::Inconclusive => pal.dim,
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "监控复验：[{}] {}",
+                            followup.status.label(),
+                            followup.summary
+                        ))
+                        .size(FONT_SECONDARY)
+                        .color(color),
+                    );
+                    if let Some(observation) = &followup.observation {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "应用后窗口：{} 条新事件，新增事故 {}，新增采集溢出 {}，新增交付证据缺口 {}/{}，新增高危信号 {}",
+                                observation.new_events,
+                                observation.new_incidents,
+                                observation.new_tap_dropped,
+                                observation.new_delivery_evidence_gaps,
+                                observation.new_delivery_judged,
+                                observation.new_severe_signals
+                            ))
+                            .size(FONT_CAPTION)
+                            .color(pal.dim),
+                        );
+                    }
                 }
                 let mut note = state
                     .ade_proposal_note
@@ -1204,6 +1373,30 @@ fn run_action(state: &mut AppState, action: AdeAction) {
                     Ok(summary)
                 } else {
                     Err(report.error.unwrap_or(summary))
+                }
+            });
+        }
+        AdeAction::EvaluateFollowups => {
+            let ws = PathBuf::from(&state.active_project);
+            spawn_bg(state, "正在复验已应用提案…", async move {
+                let engine = EvolutionEngine::new(ws);
+                let updates = engine.evaluate_followups().map_err(|e| e.to_string())?;
+                if updates.is_empty() {
+                    Ok("没有可更新的复验结论（可能尚无应用后监控事件）".into())
+                } else {
+                    Ok(format!(
+                        "复验更新 {} 条：{}",
+                        updates.len(),
+                        updates
+                            .iter()
+                            .map(|update| format!(
+                                "{} [{}]",
+                                update.title,
+                                update.status.label()
+                            ))
+                            .collect::<Vec<_>>()
+                            .join("；")
+                    ))
                 }
             });
         }

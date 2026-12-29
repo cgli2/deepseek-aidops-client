@@ -19,6 +19,9 @@ use harness_capability::agent_runtime::{
 use harness_core::error::{Error, Result};
 use serde_json::json;
 
+use super::context::{
+    record_shared_fact, render_task_context, ContextBudget, SharedFactStore,
+};
 use super::delivery::{build_delivery, changed_between, decide_unit, snapshot_changes};
 use super::eval::EvalRunOptions;
 use super::head::{answer_clarification, create_requirement, re_evaluate};
@@ -341,6 +344,52 @@ impl AdeOrchestrator {
         let seq = Arc::new(AtomicU64::new(store.next_trace_seq(&run_id)));
         let trace_lock = Arc::new(Mutex::new(()));
         let mut context = build_context_bundle(run);
+        // 跨运行共享事实：按当前需求相关性检索（引用摘要，不重放全量历史）。
+        if let Ok(fact_store) = SharedFactStore::load(&self.workspace) {
+            let query = format!(
+                "{} {}",
+                run.requirement.raw,
+                run.requirement.goals.join(" ")
+            );
+            for record in fact_store.search(&query, 20) {
+                if !context
+                    .shared_facts
+                    .iter()
+                    .any(|fact| fact.key == record.key && fact.value == record.value)
+                {
+                    context.shared_facts.push(SharedFact {
+                        key: record.key,
+                        value: truncate(&record.value, 300),
+                        source_task: format!(
+                            "{}:{}",
+                            record.source_run,
+                            record.source_task.as_deref().unwrap_or("run")
+                        ),
+                    });
+                }
+            }
+        }
+        // MCP 资源：拉取摘录注入上下文，全文写入运行目录 mcp-resources.json。
+        let (mcp_resources, mcp_warnings) =
+            super::mcp::load_mcp_resources(&self.workspace).await;
+        if !mcp_resources.is_empty() || !mcp_warnings.is_empty() {
+            trace_event(
+                &store,
+                &seq,
+                &trace_lock,
+                &run_id,
+                None,
+                "mcp_resources_loaded",
+                json!({
+                    "resources": mcp_resources.len(),
+                    "warnings": mcp_warnings,
+                }),
+            );
+            if !mcp_resources.is_empty() {
+                let _ = store.write_mcp_resources(&run_id, &mcp_resources);
+            }
+        }
+        context.mcp_resources = mcp_resources;
         store.write_context(&run_id, &context)?;
 
         loop {
@@ -509,6 +558,9 @@ impl AdeOrchestrator {
 
             for result in results {
                 apply_task_result(run, &mut context, &result);
+                if result.state == TaskState::Done {
+                    self.record_task_fact(run, &result);
+                }
                 store.write_context(&run_id, &context)?;
                 sink(AdeEvent::TaskFinished {
                     run_id: run_id.clone(),
@@ -573,6 +625,36 @@ impl AdeOrchestrator {
         Ok(())
     }
 
+    fn record_task_fact(&self, run: &AdeRun, result: &TaskResult) {
+        let Some(summary) = result
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|summary| !summary.is_empty())
+        else {
+            return;
+        };
+        let title = run
+            .work_order
+            .task(&result.task_id)
+            .map(|task| task.title.as_str())
+            .unwrap_or(result.task_id.as_str());
+        let mut evidence = result.changed_files.clone();
+        evidence.extend(result.artifacts.iter().cloned());
+        let record = SharedFactRecord {
+            key: format!("任务结论：{} / {}", run.title, title),
+            value: truncate(summary, 600),
+            source_run: run.run_id.clone(),
+            source_task: Some(result.task_id.clone()),
+            evidence,
+            created_ms: now_ms(),
+            updated_ms: now_ms(),
+        };
+        if let Err(error) = record_shared_fact(&self.workspace, record) {
+            tracing::warn!(%error, "记录跨运行共享事实失败");
+        }
+    }
+
     /// 人工验收：通过/驳回某个最小审查单元，并推进运行状态。
     pub fn decide(
         &self,
@@ -587,8 +669,52 @@ impl AdeOrchestrator {
         if run.delivery.is_none() {
             return Err(Error::Runtime(format!("运行 `{run_id}` 尚未产出交付包")));
         }
+        let unit_snapshot = run
+            .delivery
+            .as_ref()
+            .and_then(|package| package.units.iter().find(|unit| unit.id == unit_id))
+            .cloned();
         if !decide_unit(&mut run, unit_id, decision.clone()) {
             return Err(Error::Runtime(format!("审查单元 `{unit_id}` 不存在")));
+        }
+        if let Some(unit) = unit_snapshot {
+            let (key, value) = match &decision {
+                ReviewDecision::Approved { note, .. } => (
+                    format!("验收通过：{}", unit.title),
+                    format!(
+                        "文件：{}{}",
+                        if unit.files.is_empty() {
+                            "（无）".to_string()
+                        } else {
+                            unit.files.join("、")
+                        },
+                        if note.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("；备注：{note}")
+                        }
+                    ),
+                ),
+                ReviewDecision::Rejected { reason, .. } => (
+                    format!("验收驳回：{}", unit.title),
+                    format!("原因：{reason}；摘要：{}", truncate(&unit.summary, 200)),
+                ),
+                ReviewDecision::Pending => (String::new(), String::new()),
+            };
+            if !key.is_empty() {
+                let record = SharedFactRecord {
+                    key,
+                    value,
+                    source_run: run_id.to_string(),
+                    source_task: unit.task_id.clone(),
+                    evidence: vec![format!("unit:{unit_id}")],
+                    created_ms: now_ms(),
+                    updated_ms: now_ms(),
+                };
+                if let Err(error) = record_shared_fact(&self.workspace, record) {
+                    tracing::warn!(%error, "记录验收共享事实失败");
+                }
+            }
         }
         store.append_trace(&TraceRecord {
             seq: store.next_trace_seq(run_id),
@@ -822,6 +948,7 @@ impl AdeOrchestrator {
                                     task_id: result.task_id.clone(),
                                     patch_path,
                                     changed_files: result.changed_files.clone(),
+                                    worktree_path: Some(PathBuf::from(&worktree.path)),
                                 });
                                 pending_merge.push((index, worktree.clone()));
                             }
@@ -874,6 +1001,8 @@ impl AdeOrchestrator {
                 "isolated_tasks": report.isolated_tasks,
                 "merged_tasks": report.merged_tasks,
                 "issues": report.issues,
+                "resolved_overlaps": report.resolved_overlaps,
+                "contracts": report.contracts,
                 "gate_commands": report.gate_commands,
                 "eval": report.eval.as_ref().map(|eval| json!({
                     "ok": eval.ok,
@@ -1259,6 +1388,7 @@ fn build_context_bundle(run: &AdeRun) -> ContextBundle {
         shared_facts: Vec::new(),
         handoff_notes: Vec::new(),
         artifacts,
+        mcp_resources: Vec::new(),
     }
 }
 
@@ -1337,30 +1467,14 @@ fn build_task_prompt(
     for item in &requirement.acceptance {
         out.push_str(&format!("- {} {}\n", item.id, item.text));
     }
-    if !context.skills.is_empty() {
-        out.push_str("\n## 已绑定用户经验技能（必须遵循）\n\n");
-        for skill in &context.skills {
-            out.push_str(&format!(
-                "### {}（{}）\n{}\n\n",
-                skill.name, skill.skill_id, skill.excerpt
-            ));
-        }
-    }
-    if !context.shared_facts.is_empty() {
-        out.push_str("\n## 已确认事实与上游交接\n\n");
-        for fact in &context.shared_facts {
-            out.push_str(&format!("- [{}] {}：{}\n", fact.source_task, fact.key, fact.value));
-        }
-        for note in &context.handoff_notes {
-            if !note.changed_files.is_empty() {
-                out.push_str(&format!(
-                    "- 任务 {} 改动文件：{}\n",
-                    note.from_task,
-                    note.changed_files.join("、")
-                ));
-            }
-        }
-    }
+    out.push('\n');
+    out.push_str(&render_task_context(
+        requirement,
+        work_order,
+        context,
+        task,
+        ContextBudget::from_env().max_chars,
+    ));
     out.push_str(&format!(
         "\n## 当前任务：{}（{}）\n\n{}\n\n## 期望输出\n\n{}\n",
         task.title,
@@ -1368,20 +1482,6 @@ fn build_task_prompt(
         task.instruction,
         task.expected_output
     ));
-    if let Some(task_ctx) = work_order.task(&task.id).and_then(|t| {
-        t.depends_on
-            .iter()
-            .filter_map(|dep| work_order.task(dep))
-            .filter_map(|prev| {
-                prev.summary
-                    .as_deref()
-                    .map(|s| format!("### 上游任务 {}（{}）\n{}\n\n", prev.id, prev.role.label(), truncate(s.trim(), 1200)))
-            })
-            .next()
-    }) {
-        out.push_str("\n## 直接上游交付\n\n");
-        out.push_str(&task_ctx);
-    }
     out.push_str(
         "\n## 执行纪律\n\n\
          - 只修改与当前需求直接相关的文件；不要提交或推送 git；\n\
@@ -1432,6 +1532,7 @@ mod tests {
         SummaryOnly,
         WritePerTask,
         WriteShared,
+        WriteSharedDisjoint,
     }
 
     #[async_trait]
@@ -1516,6 +1617,24 @@ mod tests {
                         ok: true,
                         summary: format!("已实现 src/{}.rs", request.task_id),
                         session_id: Some("mock-session".into()),
+                        artifacts: vec![],
+                        exit_code: Some(0),
+                        stderr_tail: String::new(),
+                    })
+                }
+                MockMode::WriteSharedDisjoint => {
+                    let path = request.workspace.join("shared.txt");
+                    let content = std::fs::read_to_string(&path).unwrap_or_default();
+                    let content = if request.task_id == "t1" {
+                        content.replacen("line 02", "line 02 BY_T1", 1)
+                    } else {
+                        content.replacen("line 18", "line 18 BY_T2", 1)
+                    };
+                    std::fs::write(&path, content).unwrap();
+                    Ok(AgentRunOutcome {
+                        ok: true,
+                        summary: format!("已修改 shared.txt（{}）", request.task_id),
+                        session_id: None,
                         artifacts: vec![],
                         exit_code: Some(0),
                         stderr_tail: String::new(),
@@ -2047,7 +2166,10 @@ mod tests {
         assert!(!dir.path().join("src/shared.rs").exists());
         let report = run.merge_gate.as_ref().unwrap();
         assert!(!report.ok);
-        assert!(report.issues.iter().any(|issue| issue.kind == "overlap"));
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue.kind == "overlap_conflict"));
         // 失败时为排查保留隔离 worktree
         assert!(dir.path().join(".harness/ade/worktrees/run-par/t1").exists());
     }
@@ -2106,6 +2228,43 @@ mod tests {
         assert!(run.merge_gate.is_none());
         assert!(dir.path().join("src/t1.rs").is_file());
         assert!(dir.path().join("src/t2.rs").is_file());
+    }
+
+    #[tokio::test]
+    async fn parallel_write_same_file_disjoint_edits_auto_merge_in_orchestrator() {
+        let Some(dir) = init_git_workspace() else {
+            return;
+        };
+        let lines: Vec<String> = (1..=20).map(|n| format!("line {n:02}")).collect();
+        std::fs::write(dir.path().join("shared.txt"), lines.join("\n") + "\n").unwrap();
+        git_run(dir.path(), &["add", "."]);
+        git_run(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "add shared",
+            ],
+        );
+        let (set, _) = mock_set(MockMode::WriteSharedDisjoint);
+        let orchestrator = AdeOrchestrator::new(dir.path(), set).with_limits(10, 1);
+        let mut run = parallel_run(parallel_work_order());
+        orchestrator
+            .execute(&mut run, Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert_eq!(run.status, RunStatus::WaitingReview);
+        assert!(run.work_order.tasks.iter().all(|t| t.state == TaskState::Done));
+        let merged = std::fs::read_to_string(dir.path().join("shared.txt")).unwrap();
+        assert!(merged.contains("BY_T1"), "{merged}");
+        assert!(merged.contains("BY_T2"), "{merged}");
+        let report = run.merge_gate.as_ref().expect("merge gate");
+        assert!(report.ok, "{report:?}");
+        assert!(report.resolved_overlaps.contains(&"shared.txt".to_string()));
     }
 
 }

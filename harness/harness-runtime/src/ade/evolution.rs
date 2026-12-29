@@ -18,7 +18,7 @@ use serde_json::json;
 
 use super::models::*;
 use super::eval::{load_corpus, run_corpus, EvalReport, EvalRunOptions};
-use crate::monitoring::event::{AgentEventEnvelope, EventKind};
+use crate::monitoring::event::{AgentEventEnvelope, EventKind, Severity};
 use crate::monitoring::incident::{read_wal, quality_report, IncidentBook};
 
 const EVOLUTION_DIR_REL: &str = ".harness/evolution";
@@ -164,6 +164,9 @@ pub struct EvolutionProposal {
     pub rollback_ms: Option<u64>,
     #[serde(default)]
     pub rejection_reason: Option<String>,
+    /// 应用后的监控复验进度（未应用时为空）。
+    #[serde(default)]
+    pub followup: Option<EvolutionFollowUp>,
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +239,87 @@ pub struct MonitoringIngestReport {
     pub sessions: Vec<SessionMonitoringMetrics>,
     pub incidents: usize,
     pub created_proposals: Vec<String>,
+    #[serde(default)]
+    pub followup_updates: Vec<FollowUpUpdate>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpStatus {
+    Pending,
+    Improved,
+    NotImproved,
+    Inconclusive,
+}
+
+impl FollowUpStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Pending => "待观察",
+            Self::Improved => "已改善",
+            Self::NotImproved => "未改善",
+            Self::Inconclusive => "无法判定",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MonitoringBaseline {
+    pub captured_ms: u64,
+    pub total_events: u64,
+    pub incidents: u32,
+    pub tap_dropped: u64,
+    pub delivery_evidence_gaps: u32,
+    pub severe_signals: u32,
+    pub max_repeat: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FollowUpObservation {
+    pub evaluated_ms: u64,
+    pub new_events: u64,
+    pub new_incidents: u32,
+    pub new_tap_dropped: u64,
+    pub new_delivery_judged: u32,
+    pub new_delivery_evidence_gaps: u32,
+    pub new_severe_signals: u32,
+    pub new_max_repeat: u32,
+}
+
+/// 提案应用后的监控复验记录：对比应用后窗口的监控指标是否改善。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvolutionFollowUp {
+    pub created_ms: u64,
+    #[serde(default)]
+    pub target_session: Option<String>,
+    /// incident / delivery_evidence_gap / tap_overflow / severe_signals / general
+    pub kind: String,
+    pub baseline: MonitoringBaseline,
+    pub status: FollowUpStatus,
+    #[serde(default)]
+    pub evaluated_ms: Option<u64>,
+    pub summary: String,
+    #[serde(default)]
+    pub observation: Option<FollowUpObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowUpUpdate {
+    pub proposal_id: String,
+    pub title: String,
+    pub status: FollowUpStatus,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+struct WindowMetrics {
+    total_events: u64,
+    incidents: u32,
+    tap_dropped: u64,
+    delivery_judged: u32,
+    delivery_evidence_gaps: u32,
+    severe_signals: u32,
+    max_repeat: u32,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -380,6 +464,7 @@ impl EvolutionEngine {
             applied_ms: None,
             rollback_ms: None,
             rejection_reason: None,
+            followup: None,
         };
         self.save(&proposal)?;
         self.ledger(&proposal, "proposed")?;
@@ -790,7 +875,247 @@ impl EvolutionEngine {
 
         self.save_monitoring_state(&state)?;
         report.created_proposals = created;
+        if let Ok(updates) = self.evaluate_followups() {
+            report.followup_updates = updates;
+        }
         Ok(report)
+    }
+
+    fn scan_monitoring_events(&self) -> Vec<AgentEventEnvelope> {
+        let mut dirs = Vec::new();
+        collect_monitoring_files(
+            &self.workspace.join(".harness/self-monitor/spool"),
+            &mut dirs,
+        );
+        dirs.sort();
+        let mut seen = HashSet::new();
+        let mut events = Vec::new();
+        for path in dirs {
+            if let Ok((batch, _)) = read_wal(&path) {
+                for event in batch {
+                    if !event.event_id.is_empty() && !seen.insert(event.event_id.clone()) {
+                        continue;
+                    }
+                    events.push(event);
+                }
+            }
+        }
+        events
+    }
+
+    fn monitoring_window(
+        events: &[AgentEventEnvelope],
+        since_ms: Option<u64>,
+        session: Option<&str>,
+    ) -> WindowMetrics {
+        let filtered: Vec<AgentEventEnvelope> = events
+            .iter()
+            .filter(|event| {
+                since_ms.map(|since| event.ts_ms > since).unwrap_or(true)
+                    && session.map(|id| event.session_id == id).unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        let book = IncidentBook::fold(&filtered);
+        let mut metrics = WindowMetrics {
+            total_events: filtered.len() as u64,
+            incidents: book.incidents.len() as u32,
+            ..WindowMetrics::default()
+        };
+        for event in &filtered {
+            if matches!(event.severity, Some(Severity::S0) | Some(Severity::S1)) {
+                metrics.severe_signals += 1;
+            }
+            match &event.kind {
+                EventKind::RepeatedConclusion { repeat_count, .. } => {
+                    metrics.max_repeat = metrics.max_repeat.max(*repeat_count);
+                }
+                EventKind::TapOverflow { dropped_total } => {
+                    metrics.tap_dropped = metrics.tap_dropped.saturating_add(*dropped_total);
+                }
+                EventKind::DeliveryJudged {
+                    criteria, evidenced, ..
+                } => {
+                    metrics.delivery_judged += 1;
+                    if *criteria > 0 && evidenced < criteria {
+                        metrics.delivery_evidence_gaps += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        metrics
+    }
+
+    fn monitoring_baseline(&self) -> MonitoringBaseline {
+        let events = self.scan_monitoring_events();
+        let all = Self::monitoring_window(&events, None, None);
+        MonitoringBaseline {
+            captured_ms: now_ms(),
+            total_events: all.total_events,
+            incidents: all.incidents,
+            tap_dropped: all.tap_dropped,
+            delivery_evidence_gaps: all.delivery_evidence_gaps,
+            severe_signals: all.severe_signals,
+            max_repeat: all.max_repeat,
+        }
+    }
+
+    /// 按应用后的新监控事件复验已应用提案：改善/未改善/仍待观察。
+    pub fn evaluate_followups(&self) -> Result<Vec<FollowUpUpdate>> {
+        let events = self.scan_monitoring_events();
+        let mut updates = Vec::new();
+        for mut proposal in self.list() {
+            if proposal.stage != EvolutionStage::Applied {
+                continue;
+            }
+            let Some(mut followup) = proposal.followup.clone() else {
+                continue;
+            };
+            if followup.status != FollowUpStatus::Pending {
+                continue;
+            }
+            let post = Self::monitoring_window(
+                &events,
+                Some(followup.created_ms),
+                followup.target_session.as_deref(),
+            );
+            if post.total_events == 0 {
+                continue;
+            }
+            let (status, summary) = match followup.kind.as_str() {
+                "incident" => {
+                    if post.incidents == 0 {
+                        (
+                            FollowUpStatus::Improved,
+                            format!(
+                                "应用后窗口 {} 条新事件未再发生事故",
+                                post.total_events
+                            ),
+                        )
+                    } else {
+                        (
+                            FollowUpStatus::NotImproved,
+                            format!(
+                                "应用后窗口 {} 条新事件仍发生 {} 起事故",
+                                post.total_events, post.incidents
+                            ),
+                        )
+                    }
+                }
+                "tap_overflow" => {
+                    if post.tap_dropped == 0 {
+                        (
+                            FollowUpStatus::Improved,
+                            format!(
+                                "应用后窗口 {} 条新事件未再出现采集溢出",
+                                post.total_events
+                            ),
+                        )
+                    } else {
+                        (
+                            FollowUpStatus::NotImproved,
+                            format!(
+                                "应用后窗口仍采集溢出 {} 条",
+                                post.tap_dropped
+                            ),
+                        )
+                    }
+                }
+                "delivery_evidence_gap" => {
+                    if post.delivery_judged == 0 {
+                        continue;
+                    }
+                    if post.delivery_evidence_gaps == 0 {
+                        (
+                            FollowUpStatus::Improved,
+                            format!(
+                                "应用后窗口 {} 次交付判定均无证据缺口",
+                                post.delivery_judged
+                            ),
+                        )
+                    } else {
+                        (
+                            FollowUpStatus::NotImproved,
+                            format!(
+                                "应用后窗口 {} 次交付判定中仍有 {} 次证据缺口",
+                                post.delivery_judged, post.delivery_evidence_gaps
+                            ),
+                        )
+                    }
+                }
+                "severe_signals" => {
+                    if post.severe_signals == 0 {
+                        (
+                            FollowUpStatus::Improved,
+                            format!(
+                                "应用后窗口 {} 条新事件未再出现 S0/S1 高危信号",
+                                post.total_events
+                            ),
+                        )
+                    } else {
+                        (
+                            FollowUpStatus::NotImproved,
+                            format!(
+                                "应用后窗口仍出现 {} 条 S0/S1 高危信号",
+                                post.severe_signals
+                            ),
+                        )
+                    }
+                }
+                _ => {
+                    if post.incidents == 0 && post.severe_signals == 0 {
+                        (
+                            FollowUpStatus::Improved,
+                            format!(
+                                "应用后窗口 {} 条新事件无新增事故与高危信号",
+                                post.total_events
+                            ),
+                        )
+                    } else {
+                        (
+                            FollowUpStatus::NotImproved,
+                            format!(
+                                "应用后窗口出现 {} 起事故、{} 条高危信号",
+                                post.incidents, post.severe_signals
+                            ),
+                        )
+                    }
+                }
+            };
+            let evaluated_ms = now_ms();
+            followup.evaluated_ms = Some(evaluated_ms);
+            followup.status = status;
+            followup.summary = summary.clone();
+            followup.observation = Some(FollowUpObservation {
+                evaluated_ms,
+                new_events: post.total_events,
+                new_incidents: post.incidents,
+                new_tap_dropped: post.tap_dropped,
+                new_delivery_judged: post.delivery_judged,
+                new_delivery_evidence_gaps: post.delivery_evidence_gaps,
+                new_severe_signals: post.severe_signals,
+                new_max_repeat: post.max_repeat,
+            });
+            proposal.followup = Some(followup.clone());
+            proposal.updated_ms = evaluated_ms;
+            self.save(&proposal)?;
+            self.ledger(
+                &proposal,
+                match status {
+                    FollowUpStatus::Improved => "followup_improved",
+                    FollowUpStatus::NotImproved => "followup_not_improved",
+                    _ => "followup_inconclusive",
+                },
+            )?;
+            updates.push(FollowUpUpdate {
+                proposal_id: proposal.id.clone(),
+                title: proposal.title.clone(),
+                status,
+                summary,
+            });
+        }
+        Ok(updates)
     }
 
     /// 在隔离沙箱副本中应用补丁并运行验证命令。
@@ -987,10 +1312,25 @@ impl EvolutionEngine {
         }
         proposal.backups = backups;
         proposal.stage = EvolutionStage::Applied;
-        proposal.applied_ms = Some(now_ms());
-        proposal.updated_ms = now_ms();
+        let applied_ms = now_ms();
+        proposal.applied_ms = Some(applied_ms);
+        proposal.updated_ms = applied_ms;
+        // 应用即登记监控复验：记录当前监控基线，等待后续新事件评估是否改善。
+        let (target_session, kind) = followup_target(&proposal);
+        let baseline = self.monitoring_baseline();
+        proposal.followup = Some(EvolutionFollowUp {
+            created_ms: baseline.captured_ms,
+            target_session,
+            kind,
+            baseline,
+            status: FollowUpStatus::Pending,
+            evaluated_ms: None,
+            summary: "已应用，等待应用后的监控事件复验".into(),
+            observation: None,
+        });
         self.save(&proposal)?;
         self.ledger(&proposal, "applied")?;
+        self.ledger(&proposal, "followup_pending")?;
         Ok(proposal)
     }
 
@@ -1016,9 +1356,36 @@ impl EvolutionEngine {
         proposal.stage = EvolutionStage::RolledBack;
         proposal.rollback_ms = Some(now_ms());
         proposal.updated_ms = now_ms();
+        if let Some(followup) = proposal.followup.as_mut() {
+            if followup.status == FollowUpStatus::Pending {
+                followup.status = FollowUpStatus::Inconclusive;
+                followup.summary = "提案已回滚，停止复验".into();
+            }
+        }
         self.save(&proposal)?;
         self.ledger(&proposal, "rolled_back")?;
         Ok(proposal)
+    }
+}
+
+fn followup_target(proposal: &EvolutionProposal) -> (Option<String>, String) {
+    match proposal.source_ref.as_deref() {
+        Some(reference) if reference.starts_with("monitoring:incident:") => {
+            let rest = &reference["monitoring:incident:".len()..];
+            let session = rest
+                .rsplit_once('#')
+                .map(|(session, _)| session)
+                .unwrap_or(rest);
+            (Some(session.to_string()), "incident".into())
+        }
+        Some(reference) if reference.starts_with("monitoring:metric:") => {
+            let rest = &reference["monitoring:metric:".len()..];
+            match rest.rsplit_once(':') {
+                Some((session, kind)) => (Some(session.to_string()), kind.to_string()),
+                None => (None, "general".into()),
+            }
+        }
+        _ => (None, "general".into()),
     }
 }
 
@@ -1353,6 +1720,7 @@ mod tests {
                     reason: "改动范围过大".into(),
                     decided_ms: now_ms(),
                 },
+                hunk: None,
             }],
             acceptance: requirement.acceptance.clone(),
             test_evidence: vec![],
@@ -1627,4 +1995,205 @@ mod tests {
             .unwrap();
         assert!(proposal.patches[0].path.contains("experience-templates"));
     }
+    #[tokio::test]
+    async fn followup_tracks_post_apply_monitoring_improvement_and_regression() {
+        use crate::monitoring::event::{AgentEventEnvelope, EventClass, EventKind, Severity};
+        let dir = temp_workspace();
+        let spool = dir.path().join(".harness/self-monitor/spool/turn-fu");
+        fs::create_dir_all(&spool).unwrap();
+        let write_events = |path: &Path, events: Vec<AgentEventEnvelope>| {
+            let mut content = String::new();
+            for event in &events {
+                content.push_str(&serde_json::to_string(event).unwrap());
+                content.push('\n');
+            }
+            fs::write(path, content).unwrap();
+        };
+        let make_event = |id: &str, seq: u64, ts: u64, session: &str, class: EventClass, kind: EventKind, severity: Option<Severity>| {
+            let mut event = AgentEventEnvelope::new(session, class, kind, ts);
+            event.event_id = id.into();
+            event.seq = seq;
+            event.severity = severity;
+            event
+        };
+        // 基线：会话 sess-fu 发生一次事故
+        write_events(
+            &spool.join("events-000001.jsonl"),
+            vec![
+                make_event(
+                    "b1",
+                    1,
+                    1_000,
+                    "sess-fu",
+                    EventClass::Anomaly,
+                    EventKind::RepeatedConclusion {
+                        fingerprint: "same".into(),
+                        repeat_count: 3,
+                    },
+                    Some(Severity::S2),
+                ),
+                make_event(
+                    "b2",
+                    2,
+                    1_001,
+                    "sess-fu",
+                    EventClass::Mitigation,
+                    EventKind::GuardTerminated {
+                        reason: "no progress".into(),
+                    },
+                    Some(Severity::S1),
+                ),
+            ],
+        );
+        let engine = EvolutionEngine::new(dir.path()).with_config(EvolutionConfig {
+            verify_commands: vec!["echo ok".into()],
+            timeout_secs: 10,
+            eval_required: false,
+            eval_min_pass_rate: 1.0,
+        });
+        let ingest = engine.ingest_monitoring().unwrap();
+        let incident_proposal = engine
+            .list()
+            .into_iter()
+            .find(|p| {
+                p.source_ref
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("monitoring:incident:sess-fu#"))
+            })
+            .expect("incident proposal");
+        assert!(ingest.incidents >= 1);
+        let validated = engine.validate(&incident_proposal.id, None).await.unwrap();
+        assert_eq!(validated.stage, EvolutionStage::SandboxVerified, "{:?}", validated.sandbox);
+        engine.approve(&incident_proposal.id, "tester", "ok").unwrap();
+        let applied = engine.apply(&incident_proposal.id).unwrap();
+        let followup = applied.followup.as_ref().expect("followup created on apply");
+        assert_eq!(followup.status, FollowUpStatus::Pending);
+        assert_eq!(followup.target_session.as_deref(), Some("sess-fu"));
+        assert_eq!(followup.kind, "incident");
+        assert_eq!(followup.baseline.incidents, 1);
+
+        // 应用后窗口：同一会话只有正常事件，无新事故 → 已改善
+        let post_ts = followup.created_ms + 10_000;
+        write_events(
+            &spool.join("events-000002.jsonl"),
+            vec![
+                make_event(
+                    "p1",
+                    1,
+                    post_ts,
+                    "sess-fu",
+                    EventClass::ControlFlow,
+                    EventKind::TurnStarted,
+                    None,
+                ),
+                make_event(
+                    "p2",
+                    2,
+                    post_ts + 1,
+                    "sess-fu",
+                    EventClass::ControlFlow,
+                    EventKind::TurnFinished,
+                    None,
+                ),
+            ],
+        );
+        let ingest2 = engine.ingest_monitoring().unwrap();
+        assert_eq!(ingest2.followup_updates.len(), 1, "{:?}", ingest2.followup_updates);
+        assert_eq!(ingest2.followup_updates[0].status, FollowUpStatus::Improved);
+        let reloaded = engine.load(&incident_proposal.id).unwrap();
+        let followup = reloaded.followup.as_ref().unwrap();
+        assert_eq!(followup.status, FollowUpStatus::Improved);
+        let observation = followup.observation.as_ref().unwrap();
+        assert_eq!(observation.new_events, 2);
+        assert_eq!(observation.new_incidents, 0);
+        let ledger = fs::read_to_string(dir.path().join(".harness/evolution/ledger.jsonl")).unwrap();
+        assert!(ledger.contains("followup_pending"));
+        assert!(ledger.contains("followup_improved"));
+
+        // 另一个会话：应用后仍发生事故 → 未改善
+        write_events(
+            &spool.join("events-bad-1.jsonl"),
+            vec![
+                make_event(
+                    "bad1",
+                    1,
+                    2_000,
+                    "sess-bad",
+                    EventClass::Anomaly,
+                    EventKind::RepeatedConclusion {
+                        fingerprint: "x".into(),
+                        repeat_count: 4,
+                    },
+                    Some(Severity::S2),
+                ),
+                make_event(
+                    "bad2",
+                    2,
+                    2_001,
+                    "sess-bad",
+                    EventClass::Mitigation,
+                    EventKind::GuardTerminated {
+                        reason: "stuck".into(),
+                    },
+                    Some(Severity::S1),
+                ),
+            ],
+        );
+        engine.ingest_monitoring().unwrap();
+        let bad_proposal = engine
+            .list()
+            .into_iter()
+            .find(|p| {
+                p.source_ref
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("monitoring:incident:sess-bad#"))
+            })
+            .expect("bad incident proposal");
+        engine.validate(&bad_proposal.id, None).await.unwrap();
+        engine.approve(&bad_proposal.id, "tester", "ok").unwrap();
+        let bad_applied = engine.apply(&bad_proposal.id).unwrap();
+        let bad_followup = bad_applied.followup.as_ref().unwrap();
+        let bad_post_ts = bad_followup.created_ms + 10_000;
+        write_events(
+            &spool.join("events-bad-2.jsonl"),
+            vec![
+                make_event(
+                    "badp1",
+                    1,
+                    bad_post_ts,
+                    "sess-bad",
+                    EventClass::Anomaly,
+                    EventKind::RepeatedConclusion {
+                        fingerprint: "x".into(),
+                        repeat_count: 4,
+                    },
+                    Some(Severity::S2),
+                ),
+                make_event(
+                    "badp2",
+                    2,
+                    bad_post_ts + 1,
+                    "sess-bad",
+                    EventClass::Mitigation,
+                    EventKind::GuardTerminated {
+                        reason: "stuck again".into(),
+                    },
+                    Some(Severity::S1),
+                ),
+            ],
+        );
+        let ingest3 = engine.ingest_monitoring().unwrap();
+        assert!(ingest3
+            .followup_updates
+            .iter()
+            .any(|u| u.proposal_id == bad_proposal.id && u.status == FollowUpStatus::NotImproved));
+        let bad_reloaded = engine.load(&bad_proposal.id).unwrap();
+        assert_eq!(
+            bad_reloaded.followup.as_ref().unwrap().status,
+            FollowUpStatus::NotImproved
+        );
+        let ledger = fs::read_to_string(dir.path().join(".harness/evolution/ledger.jsonl")).unwrap();
+        assert!(ledger.contains("followup_not_improved"));
+    }
+
 }

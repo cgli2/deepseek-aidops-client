@@ -65,11 +65,13 @@ Consumer（ADE 编排器 / UI / CLI）只依赖上述 trait，换 Provider 零�
 | Qoder | CLI（有 `qoder-acp` 时优先 ACP） | `qoder -p --output-format stream-json --verbose --permission-mode {permission}`，`--resume {session}` 续跑 | `~/.qoder` |
 | WorkBuddy | CLI（可用 agents.json 配 ACP） | `workbuddy -p --output-format stream-json ... --permission-mode {permission}` | `~/.workbuddy` |
 | OpenCode | **ACP 优先** | `opencode acp`（session/load 续跑）→ 握手失败降级 `opencode run --format json -s {session}` | `~/.config/opencode` |
+| CodeBuddy | **ACP 优先** | `codebuddy --acp` → 握手失败降级 `codebuddy -p --output-format stream-json --verbose --permission-mode {permission}`（`--resume {session}` 续跑） | `~/.codebuddy` |
+| DeepSeek Harness (dsh) | **ACP 优先** | `dsh --profile acp` → 降级 `dsh --profile headless --json -`（`--session-id {session}` 续跑） | `~/.dsh`（`dsh` 兜底搜索 `~/.local/bin`） |
 
 - 覆盖配置：`~/.harness/agents.json`、`<workspace>/.harness/agents.json`、`HARNESS_AGENTS_CONFIG`；
   支持 `enabled / command / args / prompt_delivery / roles / config_dir / display_name`，也可注册自定义 Agent。
-- 环境变量覆盖命令：`HARNESS_AGENT_{CODEX|CLAUDE|QODER|WORKBUDDY|OPENCODE}_CMD`（CLI）与
-  `HARNESS_AGENT_*_ACP_CMD`（ACP 直连）。
+- 环境变量覆盖命令：`HARNESS_AGENT_{CODEX|CLAUDE|QODER|WORKBUDDY|OPENCODE|CODEBUDDY|DSH}_CMD`（CLI）与
+  `HARNESS_AGENT_*_ACP_CMD`（ACP 直连）；命令解析在 PATH 之外兜底 `~/.local/bin` 与 `~/.npm-global`。
 - ACP 直连：内置 `opencode acp`；本机存在 `codex-acp` / `claude-code-acp` / `qoder-acp` 适配器时自动优先；
   任意 Agent 可通过 `.harness/agents.json` 的 `acp_command` / `acp_args` / `acp_resume_args` 接入 ACP 服务。
   握手失败或未安装 ACP 时自动降级 CLI。

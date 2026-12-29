@@ -20,6 +20,9 @@ pub enum AgentRuntimeKind {
     ClaudeCode,
     Qoder,
     WorkBuddy,
+    CodeBuddy,
+    #[serde(rename = "deepseek_harness")]
+    DeepSeekHarness,
     OpenCode,
     Custom,
 }
@@ -31,6 +34,8 @@ impl AgentRuntimeKind {
             Self::ClaudeCode => "Claude Code",
             Self::Qoder => "Qoder",
             Self::WorkBuddy => "WorkBuddy",
+            Self::CodeBuddy => "CodeBuddy",
+            Self::DeepSeekHarness => "DeepSeek Harness (dsh)",
             Self::OpenCode => "OpenCode",
             Self::Custom => "自定义 Agent",
         }

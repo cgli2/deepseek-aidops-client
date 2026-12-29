@@ -148,6 +148,8 @@ def main():
                 {"id": "workbuddy", "enabled": False},
                 {"id": "qoder", "enabled": False},
                 {"id": "opencode", "enabled": False},
+                {"id": "codebuddy", "enabled": False},
+                {"id": "dsh", "enabled": False},
                 {
                     "id": "opencode-coder",
                     "display_name": "OpenCode CLI (build)",

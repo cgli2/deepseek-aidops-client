@@ -538,12 +538,14 @@ pub fn kind_key(kind: &AgentRuntimeKind) -> &'static str {
         AgentRuntimeKind::ClaudeCode => "claude_code",
         AgentRuntimeKind::Qoder => "qoder",
         AgentRuntimeKind::WorkBuddy => "work_buddy",
+        AgentRuntimeKind::CodeBuddy => "code_buddy",
+        AgentRuntimeKind::DeepSeekHarness => "deepseek_harness",
         AgentRuntimeKind::OpenCode => "open_code",
         _ => "custom",
     }
 }
 
-pub fn kind_options() -> [(&'static str, &'static str); 6] {
+pub fn kind_options() -> [(&'static str, &'static str); 8] {
     [
         ("custom", "自定义"),
         ("open_code", "OpenCode"),
@@ -551,6 +553,8 @@ pub fn kind_options() -> [(&'static str, &'static str); 6] {
         ("claude_code", "Claude Code"),
         ("qoder", "Qoder"),
         ("work_buddy", "WorkBuddy"),
+        ("code_buddy", "CodeBuddy"),
+        ("deepseek_harness", "DeepSeek Harness (dsh)"),
     ]
 }
 
@@ -560,6 +564,8 @@ fn parse_kind(value: &str) -> AgentRuntimeKind {
         "claude_code" => AgentRuntimeKind::ClaudeCode,
         "qoder" => AgentRuntimeKind::Qoder,
         "work_buddy" => AgentRuntimeKind::WorkBuddy,
+        "code_buddy" => AgentRuntimeKind::CodeBuddy,
+        "deepseek_harness" => AgentRuntimeKind::DeepSeekHarness,
         "open_code" => AgentRuntimeKind::OpenCode,
         _ => AgentRuntimeKind::Custom,
     }
@@ -641,6 +647,20 @@ mod tests {
         let entry = blank.to_entry().unwrap();
         assert_eq!(entry.id, "my_agent");
         assert_eq!(entry.protocol, None); // auto
+
+        // CodeBuddy 与 DeepSeek Harness 应出现在类型选项中并可往返
+        let keys: Vec<&str> = kind_options().iter().map(|(key, _)| *key).collect();
+        assert!(keys.contains(&"code_buddy") && keys.contains(&"deepseek_harness"));
+        let mut form = AdeAgentForm::blank();
+        form.id = "cb".into();
+        form.kind = "code_buddy".into();
+        let entry = form.to_entry().unwrap();
+        assert_eq!(entry.kind, Some(AgentRuntimeKind::CodeBuddy));
+        let mut form = AdeAgentForm::blank();
+        form.id = "dsh".into();
+        form.kind = "deepseek_harness".into();
+        let entry = form.to_entry().unwrap();
+        assert_eq!(entry.kind, Some(AgentRuntimeKind::DeepSeekHarness));
     }
 
     #[test]

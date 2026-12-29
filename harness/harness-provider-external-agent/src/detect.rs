@@ -46,34 +46,53 @@ pub fn resolve_program(program: &str) -> Option<PathBuf> {
         }
         return None;
     }
-    let path_var = std::env::var_os("PATH")?;
     let exts = executable_extensions();
-    for dir in std::env::split_paths(&path_var) {
-        let base = dir.join(program);
-        if executable_exists(&base) {
-            // Windows 上无扩展名文件可能是 sh 脚本，优先找 .exe/.cmd 等可执行扩展。
-            #[cfg(windows)]
-            {
-                let has_exec_ext = base
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .map(|ext| {
-                        exts.iter()
-                            .any(|allowed| allowed.trim_start_matches('.') == ext.to_ascii_lowercase())
-                    })
-                    .unwrap_or(false);
-                if has_exec_ext {
-                    return Some(base);
-                }
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        search_dirs.extend(std::env::split_paths(&path_var));
+    }
+    // 常见用户级安装目录兜底：dsh 等 CLI 常装到 ~/.local/bin 但未必在 GUI 进程 PATH 中。
+    if let Some(home) = home_dir() {
+        for rel in [".local/bin", ".npm-global"] {
+            let dir = home.join(rel);
+            if dir.is_dir() && !search_dirs.iter().any(|existing| existing == &dir) {
+                search_dirs.push(dir);
             }
-            #[cfg(not(windows))]
-            return Some(base);
         }
-        for ext in &exts {
-            let with_ext = dir.join(format!("{program}{ext}"));
-            if executable_exists(&with_ext) {
-                return Some(with_ext);
+    }
+    for dir in search_dirs {
+        if let Some(found) = resolve_in_dir(&dir, program, &exts) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_in_dir(dir: &Path, program: &str, exts: &[String]) -> Option<PathBuf> {
+    let base = dir.join(program);
+    if executable_exists(&base) {
+        // Windows 上无扩展名文件可能是 sh 脚本，优先找 .exe/.cmd 等可执行扩展。
+        #[cfg(windows)]
+        {
+            let has_exec_ext = base
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| {
+                    exts.iter()
+                        .any(|allowed| allowed.trim_start_matches('.') == ext.to_ascii_lowercase())
+                })
+                .unwrap_or(false);
+            if has_exec_ext {
+                return Some(base);
             }
+        }
+        #[cfg(not(windows))]
+        return Some(base);
+    }
+    for ext in exts {
+        let with_ext = dir.join(format!("{program}{ext}"));
+        if executable_exists(&with_ext) {
+            return Some(with_ext);
         }
     }
     None
@@ -385,6 +404,21 @@ mod tests {
     fn resolve_program_finds_existing_absolute_path() {
         let exe = std::env::current_exe().unwrap();
         assert!(resolve_program(&exe.to_string_lossy()).is_some());
+    }
+
+    #[test]
+    fn resolve_in_dir_finds_windows_shim_or_unix_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let exts = executable_extensions();
+        std::fs::write(dir.path().join("dsh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(dir.path().join("dsh.cmd"), "@echo off\n").unwrap();
+        let found = resolve_in_dir(dir.path(), "dsh", &exts).unwrap();
+        if cfg!(windows) {
+            assert_eq!(found.extension().and_then(|e| e.to_str()), Some("cmd"));
+        } else {
+            assert_eq!(found.file_name().and_then(|n| n.to_str()), Some("dsh"));
+        }
+        assert!(resolve_in_dir(dir.path(), "missing-tool", &exts).is_none());
     }
 
     #[test]

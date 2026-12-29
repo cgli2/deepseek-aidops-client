@@ -219,6 +219,76 @@ pub fn builtin_presets() -> Vec<AgentPreset> {
             acp_adapter_programs: vec![],
             detail: "优先 ACP（opencode acp，支持 session/load 续跑），握手失败降级 opencode run --format json".into(),
         },
+        AgentPreset {
+            id: "codebuddy".into(),
+            display_name: "CodeBuddy".into(),
+            kind: AgentRuntimeKind::CodeBuddy,
+            roles: vec![
+                AgentRole::Planning,
+                AgentRole::Coding,
+                AgentRole::Testing,
+                AgentRole::Review,
+                AgentRole::Integration,
+            ],
+            preferred_protocol: AgentProtocol::Acp,
+            acp: Some(CommandSpec {
+                program: "codebuddy".into(),
+                args: vec!["--acp".into()],
+                prompt_delivery: PromptDelivery::Stdin,
+                resume_args: vec![],
+            }),
+            cli: CommandSpec {
+                program: "codebuddy".into(),
+                args: vec![
+                    "-p".into(),
+                    "--output-format".into(),
+                    "stream-json".into(),
+                    "--verbose".into(),
+                    "--permission-mode".into(),
+                    "{permission}".into(),
+                ],
+                prompt_delivery: PromptDelivery::Stdin,
+                resume_args: vec!["--resume".into(), "{session}".into()],
+            },
+            config_dir: Some(".codebuddy".into()),
+            env_override: "HARNESS_AGENT_CODEBUDDY_CMD".into(),
+            acp_adapter_programs: vec![],
+            detail: "优先 ACP（codebuddy --acp），握手失败降级 codebuddy -p stream-json；复用 ~/.codebuddy 登录态与配置".into(),
+        },
+        AgentPreset {
+            id: "dsh".into(),
+            display_name: "DeepSeek Harness (dsh)".into(),
+            kind: AgentRuntimeKind::DeepSeekHarness,
+            roles: vec![
+                AgentRole::Planning,
+                AgentRole::Coding,
+                AgentRole::Testing,
+                AgentRole::Review,
+                AgentRole::Integration,
+            ],
+            preferred_protocol: AgentProtocol::Acp,
+            acp: Some(CommandSpec {
+                program: "dsh".into(),
+                args: vec!["--profile".into(), "acp".into()],
+                prompt_delivery: PromptDelivery::Stdin,
+                resume_args: vec![],
+            }),
+            cli: CommandSpec {
+                program: "dsh".into(),
+                args: vec![
+                    "--profile".into(),
+                    "headless".into(),
+                    "--json".into(),
+                    "-".into(),
+                ],
+                prompt_delivery: PromptDelivery::Stdin,
+                resume_args: vec!["--session-id".into(), "{session}".into()],
+            },
+            config_dir: Some(".dsh".into()),
+            env_override: "HARNESS_AGENT_DSH_CMD".into(),
+            acp_adapter_programs: vec![],
+            detail: "优先 ACP（dsh --profile acp），降级 dsh --profile headless --json -；复用 ~/.dsh 会话与凭据".into(),
+        },
     ]
 }
 
@@ -283,6 +353,27 @@ mod tests {
         assert_eq!(preset.preferred_protocol, AgentProtocol::Acp);
         assert!(preset.acp.is_some());
         assert_eq!(preset.cli.prompt_delivery, PromptDelivery::ArgLast);
+    }
+
+    #[test]
+    fn codebuddy_and_dsh_are_default_agents() {
+        let presets = builtin_presets();
+        let codebuddy = presets.iter().find(|p| p.id == "codebuddy").expect("codebuddy preset");
+        assert_eq!(codebuddy.kind, harness_capability::agent_runtime::AgentRuntimeKind::CodeBuddy);
+        assert_eq!(codebuddy.preferred_protocol, AgentProtocol::Acp);
+        let codebuddy_acp = codebuddy.acp.as_ref().expect("codebuddy acp");
+        assert!(codebuddy_acp.args.iter().any(|a| a == "--acp"));
+        assert_eq!(codebuddy.config_dir.as_deref(), Some(".codebuddy"));
+
+        let dsh = presets.iter().find(|p| p.id == "dsh").expect("dsh preset");
+        assert_eq!(dsh.kind, harness_capability::agent_runtime::AgentRuntimeKind::DeepSeekHarness);
+        assert_eq!(dsh.display_name, "DeepSeek Harness (dsh)");
+        let dsh_acp = dsh.acp.as_ref().expect("dsh acp");
+        assert_eq!(dsh_acp.args, vec!["--profile", "acp"]);
+        assert_eq!(dsh.cli.args, vec!["--profile", "headless", "--json", "-"]);
+        assert_eq!(dsh.cli.resume_args, vec!["--session-id", "{session}"]);
+        assert_eq!(dsh.config_dir.as_deref(), Some(".dsh"));
+        assert_eq!(dsh.env_override, "HARNESS_AGENT_DSH_CMD");
     }
 
     #[test]

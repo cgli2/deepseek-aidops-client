@@ -121,10 +121,15 @@ pub(crate) fn permission_value(kind: &AgentRuntimeKind, mode: AgentPermissionMod
             AgentPermissionMode::WorkspaceWrite => "workspace-write",
             AgentPermissionMode::FullAccess => "danger-full-access",
         },
-        AgentRuntimeKind::ClaudeCode => match mode {
+        AgentRuntimeKind::ClaudeCode | AgentRuntimeKind::CodeBuddy => match mode {
             AgentPermissionMode::ReadOnly => "default",
             AgentPermissionMode::WorkspaceWrite => "acceptEdits",
             AgentPermissionMode::FullAccess => "bypassPermissions",
+        },
+        AgentRuntimeKind::DeepSeekHarness => match mode {
+            AgentPermissionMode::ReadOnly => "read-only",
+            AgentPermissionMode::WorkspaceWrite => "workspace-write",
+            AgentPermissionMode::FullAccess => "danger-full-access",
         },
         AgentRuntimeKind::Qoder
         | AgentRuntimeKind::WorkBuddy

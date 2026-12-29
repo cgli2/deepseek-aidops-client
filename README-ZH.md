@@ -71,7 +71,7 @@ scripts\build.bat package
 
 - **头**：需求规划澄清、五维度专业评审、用户经验技能绑定（基线模板
   `harness/extensions/skill-packs/ade-delivery-experience/SKILL.md`）。
-- **中**：统一接入 Codex / Claude Code / Qoder / WorkBuddy / OpenCode（ACP 直连优先，
+- **中**：统一接入 Codex / Claude Code / Qoder / WorkBuddy / OpenCode / CodeBuddy / DeepSeek Harness (dsh)（ACP 直连优先，
   适配器/自定义 ACP 入口可配，握手失败自动降级受监督 CLI 子进程），按任务 DAG 派发，
   共享上下文 `context.md`，全过程留痕 `trace.jsonl` 与提示词快照；支持会话续跑
   （ACP `session/load` / CLI `{session}` 续跑参数）与权限策略透传（只读 / 工作区写入 / 完全访问）。

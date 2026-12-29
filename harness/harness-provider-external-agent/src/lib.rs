@@ -218,7 +218,15 @@ mod tests {
         let provider = ExternalAgentProvider::discover(dir.path());
         let descriptors = provider.descriptors();
         let ids: Vec<_> = descriptors.iter().map(|d| d.id.as_str()).collect();
-        for required in ["codex", "claude-code", "qoder", "workbuddy", "opencode"] {
+        for required in [
+            "codex",
+            "claude-code",
+            "qoder",
+            "workbuddy",
+            "opencode",
+            "codebuddy",
+            "dsh",
+        ] {
             assert!(ids.contains(&required), "missing {required} in {ids:?}");
         }
         // 未安装的 Agent 不可选中，但描述符仍可见（便于 UI 提示安装）。

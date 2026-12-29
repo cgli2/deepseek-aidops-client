@@ -230,6 +230,8 @@ def main():
                     {"id": "qoder", "enabled": False},
                     {"id": "workbuddy", "enabled": False},
                     {"id": "opencode", "enabled": False},
+                    {"id": "codebuddy", "enabled": False},
+                    {"id": "dsh", "enabled": False},
                     {
                         "id": "fake",
                         "display_name": "Fake Agent",
@@ -249,7 +251,11 @@ def main():
         agents = run_json(exe, ws, ["ade", "agents", "--json"])
         fake = next(a for a in agents if a["id"] == "fake")
         assert fake["available"] is True, fake
-        assert all(not a["available"] for a in agents if a["id"] in {"codex", "qoder", "opencode"} or a["id"] == "workbuddy"), agents
+        assert all(
+            not a["available"]
+            for a in agents
+            if a["id"] in {"codex", "qoder", "opencode", "workbuddy", "codebuddy", "dsh"}
+        ), agents
         print("[e2e] agents ok")
 
         # 2. 头部不清（短需求）→ 待澄清，且不派发任何 Agent
@@ -407,7 +413,7 @@ def main():
         }
         builtin_disabled = [
             {"id": name, "enabled": False}
-            for name in ["codex", "claude-code", "qoder", "workbuddy", "opencode"]
+            for name in ["codex", "claude-code", "qoder", "workbuddy", "opencode", "codebuddy", "dsh"]
         ]
         agents_cfg.write_text(json.dumps([*builtin_disabled, cli_agent], ensure_ascii=False), encoding="utf-8")
         old_env = os.environ.get("FAKE_LOG")
@@ -669,6 +675,8 @@ def main():
             {"id": "workbuddy", "enabled": False},
             {"id": "qoder", "enabled": False},
             {"id": "opencode", "enabled": False},
+            {"id": "codebuddy", "enabled": False},
+            {"id": "dsh", "enabled": False},
             {
                 "id": "hang-agent",
                 "display_name": "Hang Agent",

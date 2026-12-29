@@ -293,7 +293,15 @@ fn parse_status_paths(status: &str) -> Vec<String> {
             path_part
         };
         let path = path.trim_matches('"');
-        if path.is_empty() || path.starts_with(".harness/") || path.starts_with("target/") {
+        if path.is_empty()
+            || path.starts_with(".harness/")
+            || path.starts_with(".harness-memory/")
+            || path.starts_with("target/")
+            || path.starts_with("__pycache__/")
+            || path.starts_with(".pytest_cache/")
+            || path.starts_with(".mypy_cache/")
+            || path.starts_with("node_modules/")
+        {
             continue;
         }
         if !paths.contains(&path.to_string()) {

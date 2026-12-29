@@ -119,6 +119,16 @@ aidops-desktop ade evolve followups --json
 桌面端侧栏「ADE 工作台」提供同等入口。外部 Agent 可通过 `.harness/agents.json` 覆盖命令、
 参数、角色与启用状态；详情见 `docs/ADE_MULTI_AGENT_EVOLUTION_PLAN.md`。
 
+### 真实多 Agent 协作示例
+
+```bash
+# 调用本机真实 OpenCode：CLI 适配器负责编码，ACP 直连负责测试与集成
+python -I scripts/demo_multi_agent_real.py --keep
+```
+
+脚本会在临时 git 仓库实现计算器模块与 unittest（不同任务由不同注册 Agent/不同接入协议执行），
+独立运行测试核对产物后按最小审查单元验收。Qoder 需先完成 CLI 登录（`qoder` 内 `/login`）才可用于非交互执行。
+
 ## 长任务编排
 
 长任务控制面状态保存于 `<工作区>/.harness/long-horizon/`，可从 CLI 操作：

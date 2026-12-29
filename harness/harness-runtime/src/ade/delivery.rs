@@ -148,7 +148,21 @@ fn render_hunk_text(hunk: &ReviewHunk) -> String {
     out
 }
 
-/// 当前工作区变更指纹：路径 → 内容哈希（仅 git 可见的改动，忽略编排自身目录）。
+fn is_ignored_change_path(path: &str) -> bool {
+    const IGNORED_PREFIXES: [&str; 8] = [
+        ".harness/",
+        ".harness-memory/",
+        "target/",
+        "__pycache__/",
+        ".pytest_cache/",
+        ".mypy_cache/",
+        ".ruff_cache/",
+        "node_modules/",
+    ];
+    IGNORED_PREFIXES.iter().any(|prefix| path.starts_with(prefix))
+}
+
+/// 当前工作区变更指纹：路径 → 内容哈希（仅 git 可见的改动，忽略编排自身目录与缓存产物）。
 /// 非 git 工作区退化为有界目录扫描，保证无 git 时也能核算真实改动。
 pub fn snapshot_changes(workspace: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -164,7 +178,7 @@ pub fn snapshot_changes(workspace: &Path) -> BTreeMap<String, String> {
                 path_part
             };
             let path = path.trim_matches('"');
-            if path.starts_with(ADE_DIR_REL) || path.starts_with("target/") {
+            if is_ignored_change_path(path) {
                 continue;
             }
             let full = workspace.join(path);
@@ -190,7 +204,7 @@ fn walk_snapshot(
     count: &mut usize,
     depth: usize,
 ) {
-    const SKIP_DIRS: [&str; 7] = [
+    const SKIP_DIRS: [&str; 11] = [
         ".harness",
         ".harness-memory",
         ".git",
@@ -198,6 +212,10 @@ fn walk_snapshot(
         "node_modules",
         "dist",
         "ab-runs",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
     ];
     if depth > 12 || *count >= 4000 {
         return;
@@ -227,7 +245,7 @@ fn walk_snapshot(
                 Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
                 Err(_) => continue,
             };
-            if rel.starts_with(ADE_DIR_REL) {
+            if is_ignored_change_path(&rel) {
                 continue;
             }
             if let Ok(bytes) = std::fs::read(&path) {
@@ -830,6 +848,17 @@ mod tests {
         }
         assert_eq!(run.status, RunStatus::Completed);
     }
+    #[test]
+    fn ignored_change_paths_exclude_caches_and_runtime_dirs() {
+        assert!(is_ignored_change_path(".harness/ade/runs/x/run.json"));
+        assert!(is_ignored_change_path(".harness-memory/skills/sp-plan.json"));
+        assert!(is_ignored_change_path("__pycache__/calculator.cpython-311.pyc"));
+        assert!(is_ignored_change_path(".pytest_cache/v/cache/lastfailed"));
+        assert!(is_ignored_change_path("target/debug/x"));
+        assert!(!is_ignored_change_path("calculator.py"));
+        assert!(!is_ignored_change_path("src/main.rs"));
+    }
+
     #[test]
     fn parse_diff_hunks_splits_headers_and_lines() {
         let diff = "diff --git a/a.txt b/a.txt\nindex 111..222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n line1\n-old\n+new\n line3\n@@ -10,2 +10,2 @@\n line10\n-old10\n+new10\n";

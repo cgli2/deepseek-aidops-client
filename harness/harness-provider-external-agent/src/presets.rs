@@ -82,18 +82,25 @@ pub struct AgentOverride {
 }
 
 pub fn builtin_presets() -> Vec<AgentPreset> {
-    let stream_json_cli = |program: &str| CommandSpec {
-        program: program.into(),
-        args: vec![
+    let stream_json_cli = |program: &str, verbose: bool| -> CommandSpec {
+        let mut args = vec![
             "-p".into(),
             "--output-format".into(),
             "stream-json".into(),
-            "--verbose".into(),
+        ];
+        if verbose {
+            args.push("--verbose".into());
+        }
+        args.extend([
             "--permission-mode".into(),
             "{permission}".into(),
-        ],
-        prompt_delivery: PromptDelivery::Stdin,
-        resume_args: vec!["--resume".into(), "{session}".into()],
+        ]);
+        CommandSpec {
+            program: program.into(),
+            args,
+            prompt_delivery: PromptDelivery::Stdin,
+            resume_args: vec!["--resume".into(), "{session}".into()],
+        }
     };
     vec![
         AgentPreset {
@@ -140,7 +147,7 @@ pub fn builtin_presets() -> Vec<AgentPreset> {
             ],
             preferred_protocol: AgentProtocol::Cli,
             acp: None,
-            cli: stream_json_cli("claude"),
+            cli: stream_json_cli("claude", true),
             config_dir: Some(".claude".into()),
             env_override: "HARNESS_AGENT_CLAUDE_CMD".into(),
             acp_adapter_programs: vec!["claude-code-acp".into()],
@@ -159,7 +166,7 @@ pub fn builtin_presets() -> Vec<AgentPreset> {
             ],
             preferred_protocol: AgentProtocol::Cli,
             acp: None,
-            cli: stream_json_cli("qoder"),
+            cli: stream_json_cli("qoder", false),
             config_dir: Some(".qoder".into()),
             env_override: "HARNESS_AGENT_QODER_CMD".into(),
             acp_adapter_programs: vec!["qoder-acp".into()],
@@ -172,7 +179,7 @@ pub fn builtin_presets() -> Vec<AgentPreset> {
             roles: vec![AgentRole::Coding, AgentRole::Testing, AgentRole::Integration],
             preferred_protocol: AgentProtocol::Cli,
             acp: None,
-            cli: stream_json_cli("workbuddy"),
+            cli: stream_json_cli("workbuddy", false),
             config_dir: Some(".workbuddy".into()),
             env_override: "HARNESS_AGENT_WORKBUDDY_CMD".into(),
             acp_adapter_programs: vec![],
@@ -198,7 +205,12 @@ pub fn builtin_presets() -> Vec<AgentPreset> {
             }),
             cli: CommandSpec {
                 program: "opencode".into(),
-                args: vec!["run".into(), "--format".into(), "json".into()],
+                args: vec![
+                    "run".into(),
+                    "--format".into(),
+                    "json".into(),
+                    "{auto_approve}".into(),
+                ],
                 prompt_delivery: PromptDelivery::ArgLast,
                 resume_args: vec!["--session".into(), "{session}".into()],
             },
@@ -278,7 +290,10 @@ mod tests {
         let presets = builtin_presets();
         let qoder = presets.iter().find(|p| p.id == "qoder").unwrap();
         assert!(qoder.cli.args.iter().any(|a| a == "{permission}"));
+        assert!(!qoder.cli.args.iter().any(|a| a == "--verbose"), "qoder CLI 不支持 --verbose");
         assert_eq!(qoder.cli.resume_args, vec!["--resume", "{session}"]);
+        let claude = presets.iter().find(|p| p.id == "claude-code").unwrap();
+        assert!(claude.cli.args.iter().any(|a| a == "--verbose"));
         let codex = presets.iter().find(|p| p.id == "codex").unwrap();
         assert!(codex.cli.args.contains(&"{permission}".to_string()));
         assert!(!codex.acp_adapter_programs.is_empty());

@@ -42,6 +42,8 @@ impl CliRuntime {
         let permission = permission_value(&self.descriptor.kind, request.permission.mode);
         let allowed = request.permission.allowed_tools.join(",");
         let disallowed = request.permission.disallowed_tools.join(",");
+        let auto_approve = request.permission.mode != AgentPermissionMode::ReadOnly
+            && request.permission.auto_approve_tools;
         let session = request.resume_session.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let mut args = Vec::new();
         let mut index = 0;
@@ -61,14 +63,14 @@ impl CliRuntime {
                 index += 2;
                 continue;
             }
-            if let Some(expanded) = expand_arg(arg, permission, &allowed, &disallowed, session) {
+            if let Some(expanded) = expand_arg(arg, permission, &allowed, &disallowed, auto_approve, session) {
                 args.push(expanded);
             }
             index += 1;
         }
         if let Some(session) = session {
             for arg in &self.spec.resume_args {
-                if let Some(expanded) = expand_arg(arg, permission, &allowed, &disallowed, Some(session)) {
+                if let Some(expanded) = expand_arg(arg, permission, &allowed, &disallowed, auto_approve, Some(session)) {
                     args.push(expanded);
                 }
             }
@@ -79,10 +81,36 @@ impl CliRuntime {
             args.push(model.to_string());
         }
         if self.spec.prompt_delivery == PromptDelivery::ArgLast {
-            args.push(request.prompt.clone());
+            // Windows 批处理 shim（.cmd/.bat）不接受含换行的参数（Rust std 报
+            // "batch file arguments are invalid"）；此时把多行提示词压成单行。
+            let prompt = if is_batch_program(&self.program) {
+                request
+                    .prompt
+                    .replace("\r\n", " ")
+                    .replace(['\n', '\r'], " ")
+            } else {
+                request.prompt.clone()
+            };
+            args.push(prompt);
         }
         args
     }
+}
+
+fn is_batch_program(program: &std::path::Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    program
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "cmd" | "bat"
+            )
+        })
+        .unwrap_or(false)
 }
 
 /// 权限档位到各产品 CLI 参数的映射。
@@ -114,18 +142,24 @@ fn expand_arg(
     permission: &str,
     allowed: &str,
     disallowed: &str,
+    auto_approve: bool,
     session: Option<&str>,
 ) -> Option<String> {
+    if arg == "{auto_approve}" {
+        return auto_approve.then(|| "--auto".to_string());
+    }
     if arg == "{allowed_tools}" && allowed.is_empty() {
         return None;
     }
     if arg == "{disallowed_tools}" && disallowed.is_empty() {
         return None;
     }
+    let auto_approve_value = if auto_approve { "--auto" } else { "" };
     let mut out = arg
         .replace("{permission}", permission)
         .replace("{allowed_tools}", allowed)
-        .replace("{disallowed_tools}", disallowed);
+        .replace("{disallowed_tools}", disallowed)
+        .replace("{auto_approve}", auto_approve_value);
     if let Some(session) = session {
         out = out.replace("{session}", session);
     }
@@ -173,10 +207,17 @@ impl CliRuntime {
     ) -> Result<AgentRunOutcome> {
         use tokio::process::Command;
         let mut command = Command::new(&self.program);
+        // ArgLast 模式提示词随命令行传入，stdin 必须关闭（null），否则部分 CLI（如 OpenCode）
+        // 会持续等待 stdin EOF 而卡死到超时。
+        let stdin = if self.spec.prompt_delivery == PromptDelivery::Stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
         command
             .args(self.build_args(request))
             .current_dir(&request.workspace)
-            .stdin(Stdio::piped())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -554,6 +595,61 @@ mod tests {
             permission_value(&AgentRuntimeKind::ClaudeCode, AgentPermissionMode::WorkspaceWrite),
             "acceptEdits"
         );
+    }
+
+    #[test]
+    fn build_args_flattens_multiline_prompt_for_windows_batch_shim() {
+        let rt = CliRuntime::new(
+            AgentRuntimeDescriptor {
+                id: "batch".into(),
+                display_name: "Batch".into(),
+                kind: AgentRuntimeKind::Custom,
+                protocol: harness_capability::agent_runtime::AgentProtocol::Cli,
+                command: "tool.cmd".into(),
+                available: true,
+                version: None,
+                config_dir: None,
+                roles: vec![],
+                detail: String::new(),
+            },
+            CommandSpec {
+                program: "tool.cmd".into(),
+                args: vec!["run".into()],
+                prompt_delivery: PromptDelivery::ArgLast,
+                resume_args: vec![],
+            },
+            PathBuf::from("tool.cmd"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(dir.path().to_path_buf(), "line1\nline2\r\nline3");
+        let args = rt.build_args(&req);
+        let last = args.last().unwrap();
+        if cfg!(windows) {
+            assert!(!last.contains('\n') && !last.contains('\r'), "{last:?}");
+            assert!(last.contains("line1 line2"));
+        } else {
+            assert!(last.contains('\n'));
+        }
+    }
+
+    #[test]
+    fn build_args_expands_auto_approve_only_for_writable_policy() {
+        let rt = make_runtime_full(
+            AgentRuntimeKind::OpenCode,
+            "cmd",
+            vec!["run", "--format", "json", "{auto_approve}"],
+            PromptDelivery::Stdin,
+            vec![],
+        );
+        let Some(rt) = rt else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = request(dir.path().to_path_buf(), "p");
+        req.permission = AgentPermissionPolicy::with_mode(AgentPermissionMode::WorkspaceWrite);
+        let args = rt.build_args(&req);
+        assert!(args.contains(&"--auto".to_string()), "{args:?}");
+        req.permission = AgentPermissionPolicy::with_mode(AgentPermissionMode::ReadOnly);
+        let args = rt.build_args(&req);
+        assert!(!args.iter().any(|a| a == "--auto"), "{args:?}");
     }
 
     #[test]
